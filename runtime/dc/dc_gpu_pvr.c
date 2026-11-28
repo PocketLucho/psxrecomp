@@ -1098,9 +1098,9 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     s_filter = 0;
 #ifndef DC_PVR_NO_FILTER
     if (p->tex && !rtt) {
-        /* texel for pixel: an upright rectangle (corners in any order,
-           mirrored or not) about as wide and tall as its texels; portraits
-           and other 2D art are often drawn with texels w-1 apart */
+        /* 2D art: an upright rectangle (corners in any order, mirrored or
+           not), at any scale: portraits, and field characters, which are
+           sprites scaled with distance. Only 3D surfaces are smoothed. */
         int flat = p->n == 4;
         if (flat) {
             int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0, u0 = p->v[0].u, u1 = u0, v0 = p->v[0].v, v1 = v0;
@@ -1111,8 +1111,6 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
             }
             for (int k = 0; k < 4 && flat; k++)
                 flat = (p->v[k].x == x0 || p->v[k].x == x1) && (p->v[k].y == y0 || p->v[k].y == y1);
-            int dw = (x1 - x0) - (u1 - u0), dh = (y1 - y0) - (v1 - v0);
-            flat = flat && dw >= -1 && dw <= 1 && dh >= -1 && dh <= 1;
         }
         s_filter = !flat;
     }

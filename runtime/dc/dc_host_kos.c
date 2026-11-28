@@ -694,6 +694,7 @@ int main(int argc, char** argv)
 #include <dc/vmufs.h>
 #include <kos/fs.h>
 
+int dc_host_card_save(const char* name, const uint8_t* data, uint32_t size);
 static int vmu_dir(char* out, size_t n)
 {
     maple_device_t* dev = maple_enum_type(0, MAPLE_FUNC_MEMCARD);
@@ -712,7 +713,12 @@ static void vmu_name(const char* psx, char* out, size_t n)
 int dc_host_card_load(void (*add)(const char* name, const uint8_t* data, uint32_t size))
 {
     char dir[16], path[48];
-    if (vmu_dir(dir, sizeof dir)) return -1;
+    if (vmu_dir(dir, sizeof dir)) { dc_host_log("[card] no VMU\n"); return -1; }
+#ifdef DC_CARD_SELFTEST
+    { static uint8_t t[8192]; memset(t, 0x5A, sizeof t); t[0] = 'S'; t[1] = 'C';
+      int r = dc_host_card_save("BASLUS-00664TEST", t, sizeof t);
+      char b[48]; snprintf(b, sizeof b, "[card] selftest save %d\n", r); dc_host_log(b); }
+#endif
     file_t d = fs_open(dir, O_RDONLY | O_DIR);
     if (d < 0) return -1;
     char names[24][16]; int cnt = 0;
@@ -726,11 +732,21 @@ int dc_host_card_load(void (*add)(const char* name, const uint8_t* data, uint32_
         if (f < 0) continue;
         size_t sz = fs_total(f);
         uint8_t* buf = (uint8_t*)malloc(sz);
+        /* KallistiOS's VMU file system reads past the VMS header: what comes
+           back is the payload, padded to whole 512-byte blocks */
         vmu_pkg_t pkg;
-        if (buf && fs_read(f, buf, sz) == (ssize_t)sz && !vmu_pkg_parse(buf, sz, &pkg) && pkg.data_len > 20) {
-            char nm[21]; memcpy(nm, pkg.data, 20); nm[20] = 0;
-            add(nm, pkg.data + 20, (uint32_t)pkg.data_len - 20u);
+        const uint8_t* pay = buf; int len = (int)sz;
+        if (buf && fs_read(f, buf, sz) == (ssize_t)sz && len > 20) {
+            if (!vmu_pkg_parse(buf, sz, &pkg)) { pay = pkg.data; len = pkg.data_len; }
+            char nm[21]; memcpy(nm, pay, 20); nm[20] = 0;
+            add(nm, pay + 20, (uint32_t)len - 20u);
+#ifdef DC_LOG
+            { char b[80]; snprintf(b, sizeof b, "[card] %s: %s, %d bytes\n", names[i], nm, len - 20); dc_host_log(b); }
+#endif
         }
+#ifdef DC_LOG
+        else { char b[64]; snprintf(b, sizeof b, "[card] %s: unreadable (%d bytes)\n", names[i], (int)sz); dc_host_log(b); }
+#endif
         free(buf);
         fs_close(f);
     }
