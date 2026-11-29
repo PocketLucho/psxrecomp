@@ -134,9 +134,14 @@ static uint16_t s_clut[256];
 static inline int win_w(const DcPrim* p) { return p->tw_w > 0 && p->tw_w < 256 ? p->tw_w : 256; }
 static inline int win_h(const DcPrim* p) { return p->tw_h > 0 && p->tw_h < 256 ? p->tw_h : 256; }
 
+/* Texels kept by the textures being made: all (0), only the semi-transparent
+   ones (1, STP set) or only the opaque ones (2), for subtractive primitives,
+   where only STP texels blend. Part of every cache key. */
+static int s_clmask;
 static inline uint16_t to1555(uint16_t c)
 {
     if (!c) return 0;
+    if (s_clmask && ((c >> 15) ^ (s_clmask == 1))) return 0;
     return (uint16_t)(0x8000 | ((c & 31) << 10) | (c & (31 << 5)) | ((c >> 10) & 31));
 }
 
@@ -260,6 +265,7 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     uint32_t key = (uint32_t)depth << 30 | (p->tp_x >> 6) << 26 | (p->tp_y >> 8) << 25;
     if (depth < 2) key |= (p->clut_x >> 4) << 9 | (p->clut_y & 511);
     if (depth == 3) key = 3u << 30 | (p->tp_x & 1023) << 9 | (p->tp_y & 511);
+    else key |= (uint32_t)s_clmask << 20;
     int tw = depth == 3 ? 256 : 64 << depth;
     uint32_t cs = depth < 2 ? stamp_of((int)p->clut_x, depth == 0 ? 16 : 256, (int)p->clut_y, 1) : 0;
     const uint32_t win = depth == 3 ? 0 : (uint32_t)(win_w(p) & 511) | (uint32_t)(win_h(p) & 511) << 9 |
@@ -402,7 +408,7 @@ static int bank_for(const DcPrim* p)
 {
     const int eight = p->depth == 1, nb = eight ? NBANK8 : NBANK4, nc = eight ? 256 : 16;
     BankEnt* banks = eight ? s_bank8 : s_bank;
-    uint32_t key = (p->clut_x >> 4) << 9 | (p->clut_y & 511);
+    uint32_t key = (p->clut_x >> 4) << 9 | (p->clut_y & 511) | (uint32_t)s_clmask << 20;
     uint32_t st = stamp_of((int)p->clut_x, nc, (int)p->clut_y, 1);
 #ifdef DC_PVR_TEXSTAT
     clut_count(eight, key);
@@ -1205,9 +1211,17 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     q.tex = 0; q.semi_mode = 4; q.gouraud = 0;
     for (int k = 0; k < q.n; k++) q.v[k].r = q.v[k].g = q.v[k].b = 255;
     DcPrim a = *p; a.semi_mode = 5;
+    /* textured: only STP texels are subtracted, the others are drawn opaque */
+    const int split = p->tex && !rtt;
+    /* untextured (the dialog windows): half as dark, as asked, lighter
+       than the PlayStation's B - F */
+    if (!p->tex) for (int k = 0; k < a.n; k++) { a.v[k].r >>= 1; a.v[k].g >>= 1; a.v[k].b >>= 1; }
     emit_prim1(&q, 0, atx, aty, xf);
+    s_clmask = split;
     emit_prim1(&a, rtt, atx, aty, xf);
+    s_clmask = 0;
     emit_prim1(&q, 0, atx, aty, xf);
+    if (split) { DcPrim o = *p; o.semi = 0; s_clmask = 2; emit_prim1(&o, 0, atx, aty, xf); s_clmask = 0; }
 }
 static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 {
@@ -1321,6 +1335,14 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 int dc_gpu_hw_prim(const DcPrim* p)
 {
     if (!g_dc_pvr_on) return 0;
+#ifdef DC_PRIMLOG
+    if (s_frame % 150 == 0) { static unsigned nl; if (nl < 20000) { nl++;
+        int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
+        for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
+        char b[200]; snprintf(b, sizeof b, "[pl %u] n%d t%d d%d s%d/%d g%d raw%d %d,%d-%d,%d c%02x%02x%02x c3%02x%02x%02x tp%u,%u clut%u,%u uv%d,%d clip%d,%d-%d,%d\n", s_frame, p->n, p->tex, p->depth, p->semi, p->semi_mode, p->gouraud, p->raw,
+                 x0, y0, x1, y1, p->v[0].r, p->v[0].g, p->v[0].b, p->v[p->n-1].r, p->v[p->n-1].g, p->v[p->n-1].b, p->tp_x, p->tp_y, p->clut_x, p->clut_y, p->v[0].u, p->v[0].v, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
+        dbgio_write_str(b); } }
+#endif
     int rtt = 0, atx = (int)p->tp_x, aty = (int)p->tp_y;
     const int near = page_near_frame(p);
     if (s_nalias && s_rtt_split && p->tex && p->depth == 2) {
