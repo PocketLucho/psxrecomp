@@ -732,6 +732,12 @@ static void scene_open_ex(int ox, int oy, int cleared)
     s_bg = cleared ? 0 : ok ? 2 : 1;
     /* only the render target has this frame: copies out of it go there */
     if (s_fbk) mark_blocks(ox, oy, bw, bh, 1);
+#ifdef DC_PVR_SCENELOG
+    if (s_fbk && ok && s_frame % 50 == 0) {
+      dbgio_write_str("[bgdump]\n");
+      for (int j = 0; j < 12; j++) { char l[48]; int o = 0; for (int i = 0; i < 32; i++) { uint16_t c = g_dc_vram[(((oy + j * vh / 12) & 511) << 10) | ((ox + i * bw / 32) & 1023)];
+          int v = (c & 31) + ((c >> 5) & 31) + ((c >> 10) & 31); l[o++] = " .:-=+*#%@"[v * 10 / 94]; } l[o++] = '\n'; l[o] = 0; dbgio_write_str(l); } }
+#endif
     if (ok) blit(ox, oy, d.w > 0 ? d.w : 320, d.h > 0 ? d.h : 240);
     else if (prev) { rtt_quad_of(s_rtts[s_cur[s_slot]]); s_bg = 4; }
 }
@@ -1645,6 +1651,9 @@ int dc_gpu_hw_copy(int sx, int sy, int dx, int dy, int w, int h)
     TRACE("[tr %u] copy %d,%d -> %d,%d %dx%d\n", s_frame, sx, sy, dx, dy, w, h);
 #ifdef DC_PVR_SCENELOG
     { static int nl; if (nl < 300) { nl++; char b[128]; snprintf(b, sizeof b, "[cp %u] fbk%d %d,%d -> %d,%d %dx%d scene%d true%d\n", s_frame, s_fbk, sx, sy, dx, dy, w, h, s_scene, vram_true(sx, sy, w, h)); dbgio_write_str(b); } }
+    { static int nd; if (sx == 704 && sy == 256 && nd < 8 && (s_frame % 25 == 0 || s_frame < 1862)) { nd++; dbgio_write_str("[srcdump]\n");
+      for (int j = 0; j < 12; j++) { char l[48]; int o = 0; for (int i = 0; i < 32; i++) { uint16_t c = g_dc_vram[(((sy + j * h / 12) & 511) << 10) | ((sx + i * w / 32) & 1023)];
+          int v = (c & 31) + ((c >> 5) & 31) + ((c >> 10) & 31); l[o++] = " .:-=+*#%@"[v * 10 / 94]; } l[o++] = '\n'; l[o] = 0; dbgio_write_str(l); } } }
 #endif
     if (!g_dc_pvr_on || s_soft_frames || !s_rtt) return 0;
     DcGpuDisplay d; dc_gpu_display(&d);
@@ -1661,7 +1670,7 @@ int dc_gpu_hw_copy(int sx, int sy, int dx, int dy, int w, int h)
         pvr_ptr_t t = s_rtts[s_cur[k]];
         if (cur) { if (s_rtt_scene) rtt_split(); t = s_rtt; }
         rtt_read_rect(t, ox, oy, sx, sy, dx, dy, w, h);
-        return 1;
+        return 2;                       /* VRAM has it: no copy within VRAM */
     }
     if (!s_scene) return 0;
     /* the source lies in the frame being built, which VRAM does not have */

@@ -528,6 +528,7 @@ static void execute(const uint32_t* w, int n)
         const int hw = dc_gpu_hw_copy(sx, sy, dx, dy, ww, hh);   /* done by the PowerVR */
         if (!hw) dc_gpu_hw_sync(sx, sy, ww, hh);     /* the source may be drawn by the PowerVR */
         vram_touch(dx, dy, ww, hh);
+        if (hw == 2) return;                        /* read back from the PowerVR into VRAM */
         if (!G.check_mask && !G.set_mask && sx + ww <= 1024 && dx + ww <= 1024 && sy + hh <= 512 && dy + hh <= 512 &&
             !(dy == sy && dx > sx && dx < sx + ww)) {
             /* top to bottom, a row at a time: the same as pixel by pixel, since
