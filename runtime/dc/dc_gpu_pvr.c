@@ -127,6 +127,17 @@ static int s_ntex;
    row only redoes what it touched. */
 typedef struct { uint32_t key, win, stamp, used, cst, chash; uint16_t cells[16]; uint32_t bst[16]; pvr_ptr_t tex; } TexEnt;
 static TexEnt s_tex[NTEX];
+/* Light frames render to a texture and start from the last picture
+   (s_fbk, see scene_open_ex); the two extra targets they need are the
+   memory of the first LEND_SLOTS texture slots, lent while they last. */
+#define LEND_SLOTS 16
+static pvr_ptr_t s_lend;
+#ifdef DC_PVR_LEND_TEST2
+static int s_tex0 = LEND_SLOTS;
+#else
+static int s_tex0;                  /* first texture slot in use */
+#endif
+static int s_fbk, s_fbk_next;
 static uint16_t s_conv[256 * 256] __attribute__((aligned(32)));
 static uint16_t s_clut[256];
 
@@ -288,7 +299,7 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     uint32_t st = 0;
     if (!banded) st = stamp_of((int)p->tp_x, tw, (int)p->tp_y, 256) * 31u + cs;
     int victim = -1;
-    for (int i = 0; i < s_ntex; i++) {
+    for (int i = s_tex0; i < s_ntex; i++) {
         TexEnt* e = &s_tex[i];
         if (e->key == key && e->win == win && banded) {
             e->used = s_frame;
@@ -342,8 +353,8 @@ static pvr_ptr_t texture_for(const DcPrim* p)
         if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_tex[victim].used)) victim = i;
     }
     if (victim < 0) {               /* everything is in use: take the oldest */
-        victim = 0;
-        for (int i = 1; i < s_ntex; i++) if (s_tex[i].used < s_tex[victim].used) victim = i;
+        victim = s_tex0;
+        for (int i = s_tex0 + 1; i < s_ntex; i++) if (s_tex[i].used < s_tex[victim].used) victim = i;
 #ifdef DC_PVR_SCENELOG
         { static int nl; if (nl < 40) { nl++; char b[96]; snprintf(b, sizeof b, "[evict %u] slot %d used %u d=%d tp=%u,%u\n", s_frame, victim, s_tex[victim].used, depth, p->tp_x, p->tp_y); dbgio_write_str(b); } }
 #endif
@@ -560,6 +571,7 @@ static void blit(int x, int y, int w, int h);
 static pvr_ptr_t s_rtts[3];
 static int s_cur[2] = {0, 1}, s_scr = 2;
 static int s_rtt_valid[2];          /* the slot holds a whole frame */
+static int s_slot_o[2][2];          /* where its frame is in VRAM */
 static uint32_t s_rtt_stamp[2];     /* VRAM's generation stamp at that frame */
 static int s_slot;
 static int buf_slot(int ox, int oy) { return ox >= 300 || oy >= 200; }
@@ -640,20 +652,49 @@ static void scene_open_area_ex(int x0, int y0, int x1, int y1, int cleared)
 static void scene_open_area(int x0, int y0, int x1, int y1) { scene_open_area_ex(x0, y0, x1, y1, 1); }
 static void rtt_quad(void);
 static void rtt_quad_of(pvr_ptr_t t);
+/* Light frames (a title logo the menu is drawn over without clearing)
+   used to be drawn in software as well, to keep VRAM's copy to start the
+   next frame from. Now they render to a texture, and a frame that is not
+   cleared starts from the last one; the targets are lent texture slots. */
+static void fbk_set(int on)
+{
+    if (PVR_FEEDBACK || on == s_fbk) return;
+    if (on) {
+        if (!s_lend) return;
+        s_tex0 = LEND_SLOTS;
+        /* written once by the CPU: a texture cache keyed on these addresses
+           (an emulator's) lets go of the slots' old pages */
+        pvr_wait_render_done();
+        sq_set32(s_lend, 0, 2 * RTT_W * RTT_H * 2);
+        s_rtts[1] = s_lend; s_rtts[2] = (uint8_t*)s_lend + RTT_W * RTT_H * 2;
+    } else {
+        pvr_wait_render_done();         /* the PowerVR may still draw into them */
+#ifndef DC_PVR_LEND_TEST2
+        s_tex0 = 0;
+#endif
+        for (int i = 0; i < LEND_SLOTS; i++) { s_tex[i].key = ~0u; s_tex[i].used = 0; }
+        s_rtts[1] = s_rtts[2] = 0;
+        s_rtt = s_rtts[0];
+    }
+    s_cur[0] = 0; s_cur[1] = 1; s_scr = 2;
+    s_rtt_valid[0] = s_rtt_valid[1] = 0;
+    s_fbk = on;
+}
 static void scene_open_ex(int ox, int oy, int cleared)
 {
     pvr_wait_ready();
-#if PVR_FEEDBACK
-    s_slot = buf_slot(ox, oy);
-    if (s_rtts[2]) s_rtt = s_rtts[s_scr];
-#endif
-    s_rtt_scene = s_rtt && (s_rtt_want || PVR_FEEDBACK);
+    if (s_fbk) {
+        s_slot = buf_slot(ox, oy);
+        s_rtt = s_rtts[s_scr];
+        s_slot_o[s_slot][0] = ox; s_slot_o[s_slot][1] = oy;
+    }
+    s_rtt_scene = s_rtt && (s_rtt_want || s_fbk);
     if (s_rtt_scene) pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
     else pvr_scene_begin();
     s_rtt_split = 0; s_rtt_hit = 0;
     if (s_big) s_dark = 0;
     s_big = 0;
-    s_shadow = s_last_prims <= SHADOW_MAX && !s_dark;
+    s_shadow = s_last_prims <= SHADOW_MAX && !s_dark && !s_fbk;
 #ifdef DC_SHLOG
     s_shl_cl = cleared;
 #endif
@@ -681,8 +722,13 @@ static void scene_open_ex(int ox, int oy, int cleared)
        the PowerVR drew), else VRAM when its copy is true */
     int prev = !cleared && s_rtt_scene && s_rtt_valid[s_slot];
     int same = prev && stamp_of(ox, bw, oy, bh) == s_rtt_stamp[s_slot];
+    /* (a light frame on a render target leaves VRAM's copy marked stale:
+       VRAM is used only when the game wrote the frame there since, as a
+       restored copy) */
     int ok = !cleared && !same && vram_true(ox, oy, bw, bh);
     s_bg = cleared ? 0 : ok ? 2 : 1;
+    /* only the render target has this frame: copies out of it go there */
+    if (s_fbk) mark_blocks(ox, oy, bw, bh, 1);
     if (ok) blit(ox, oy, d.w > 0 ? d.w : 320, d.h > 0 ? d.h : 240);
     else if (prev) { rtt_quad_of(s_rtts[s_cur[s_slot]]); s_bg = 4; }
 }
@@ -853,33 +899,41 @@ static void scene_close(void)
 {
     if (!s_scene) return;
     if (s_sync) { s_sync--; s_rtt_idle = 0; }
-    s_rtt_valid[s_slot] = s_rtt_scene && s_rtts[2];     /* the whole frame went to s_rtt */
+    /* A light frame was drawn in software too, exactly (mask bits,
+       subtraction, frame feedback): show that picture over the PowerVR's
+       (into the render target when there is one: the next frame starts
+       from it) */
+    if (s_shadow && s_prims && s_prims <= SHADOW_MAX) {
+        /* the display area as the game now shows it (closing follows a
+           flip), mapped to the full screen */
+        DcGpuDisplay d; dc_gpu_display(&d);
+        if (d.enabled && !d.depth24 && d.w > 0 && d.h > 0) {
+            const int ox = s_ox, oy = s_oy;
+            s_ox = d.x; s_oy = d.y;
+            blit(d.x, d.y, d.w, d.h);
+            s_ox = ox; s_oy = oy;
+            s_dark = picture_dark(d.x, d.y, d.w, d.h);
+        }
+        s_bg = 3;
+    }
+    s_rtt_valid[s_slot] = s_rtt_scene && s_fbk;     /* the whole frame went to s_rtt */
     if (s_rtt_valid[s_slot]) { DcGpuDisplay d_; dc_gpu_display(&d_);
         s_rtt_stamp[s_slot] = stamp_of(s_ox, d_.w > 0 ? d_.w : 320, s_oy, d_.h > 0 ? d_.h : 240);
         int t = s_cur[s_slot]; s_cur[s_slot] = s_scr; s_scr = t; }
     if (s_rtt_scene) rtt_split();       /* nothing read the frame after all */
     if (s_rtt_hit) s_rtt_idle = 0;
     else if (s_rtt_want && ++s_rtt_idle > 30) s_rtt_want = 0;
-    /* A light frame was drawn in software too, exactly (mask bits,
-       subtraction, frame feedback): show that picture over the PowerVR's. */
     s_last_prims = s_prims;
+    /* the next frame: light ones render to a texture (decided now, so that
+       its first prim or fill already knows whether it clears) */
+    { int light = s_prims <= SHADOW_MAX && !s_dark && !s_rtt_want && !s_soft_frames;
+      s_fbk_next = light; }
 #ifdef DC_SHLOG
     if (s_frame % 8 == 0) { char b[128]; snprintf(b, sizeof b, "[sh %u] dark=%d prims=%u cl=%u sh=%d tex=%u flat=%u big=%u semi=%u d15=%u\n", s_frame, s_dark, s_prims, s_shl_cl, s_shadow, s_shl[0], s_shl[1], s_shl[2], s_shl[3], s_shl[4]); dbgio_write_str(b); }
     memset(s_shl, 0, sizeof s_shl);
 #endif
-    if (s_shadow && s_prims && s_prims <= SHADOW_MAX) {
-        /* the display area as the game now shows it (closing follows a
-           flip), mapped to the full screen */
-        DcGpuDisplay d; dc_gpu_display(&d);
-        if (d.enabled && !d.depth24 && d.w > 0 && d.h > 0) {
-            s_ox = d.x; s_oy = d.y;
-            blit(d.x, d.y, d.w, d.h);
-            s_dark = picture_dark(d.x, d.y, d.w, d.h);
-        }
-        s_bg = 3;
-    }
 #ifdef DC_PVR_SCENELOG
-    { DcGpuDisplay d_; dc_gpu_display(&d_); char b[128]; snprintf(b, sizeof b, "[sc %u] at %d,%d prims %u bg %d disp %d,%d %dx%d en%d rtt%d\n", s_frame, s_ox, s_oy, s_prims, s_bg, d_.x, d_.y, d_.w, d_.h, d_.enabled, s_rtt_split); dbgio_write_str(b); }
+    { DcGpuDisplay d_; dc_gpu_display(&d_); char b[128]; snprintf(b, sizeof b, "[sc %u] fbk%d/%d v%d%d at %d,%d prims %u bg %d disp %d,%d %dx%d en%d rtt%d\n", s_frame, s_fbk, s_fbk_next, s_rtt_valid[0], s_rtt_valid[1], s_ox, s_oy, s_prims, s_bg, d_.x, d_.y, d_.w, d_.h, d_.enabled, s_rtt_split); dbgio_write_str(b); }
 #endif
 #ifdef DC_PERFHUD
     hud_draw();
@@ -889,6 +943,11 @@ static void scene_close(void)
     pvr_scene_finish();
     s_scene = 0;
     g_dc_pvr_stat[3]++;
+#ifdef DC_PVR_LEND_TEST3
+    if (s_fbk_next && !s_fbk) fbk_set(1);
+#else
+    if (s_fbk_next != s_fbk) fbk_set(s_fbk_next);
+#endif
 }
 
 /* Show the VRAM display area as it is (software frames). */
@@ -1406,7 +1465,7 @@ int dc_gpu_hw_prim(const DcPrim* p)
                  p->tp_x, p->tp_y, p->clut_x, p->clut_y, p->semi, p->semi_mode, p->v[0].x, p->v[0].y, p->v[0].u, p->v[0].v, p->v[p->n-1].x, p->v[p->n-1].y, p->v[p->n-1].u, p->v[p->n-1].v, p->v[0].r, p->v[0].g, p->v[0].b, p->raw, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1, p->tw_w, p->tw_h);
         dbgio_write_str(b); } }
 #endif
-    if (!s_scene) scene_open_area_ex(p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1, !PVR_FEEDBACK);
+    if (!s_scene) scene_open_area_ex(p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1, !s_fbk);
     emit_prim(p, rtt, atx, aty, NULL);
     if (s_rtt_split && !s_rtt_scene && s_nrec < NREC) {
         RecPrim* r = &s_rec[s_nrec++]; r->p = *p; r->rtt = (uint8_t)rtt; r->atx = (int16_t)atx; r->aty = (int16_t)aty;
@@ -1447,7 +1506,7 @@ void dc_gpu_hw_fill(int x, int y, int w, int h, uint16_t c)
         if (!frame_area(x, y, x + w - 1, y + h - 1)) return;
         /* only a fill over the whole picture clears the frame */
         DcGpuDisplay d; dc_gpu_display(&d);
-        int whole = !PVR_FEEDBACK || (w >= (d.w > 0 ? d.w : 320) && h >= (d.h > 0 ? d.h : 240) - 16);
+        int whole = !s_fbk || (w >= (d.w > 0 ? d.w : 320) && h >= (d.h > 0 ? d.h : 240) - 16);
         scene_open_area_ex(x, y, x + w - 1, y + h - 1, whole);
     } else {
         /* a smaller fill (a window background...) inside the frame */
@@ -1544,12 +1603,58 @@ static void rtt_rect(int sx, int sy, int dx, int dy, int w, int h)
     s_hdr_key = ~0u;
 }
 
+/* Part of the frame rendered to s_rtt, read back into VRAM at (dx, dy):
+   a light frame on the render target saved off screen (the title menu
+   keeps a copy of the logo screen and restores it every frame). */
+static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, int dy, int w, int h)
+{
+    pvr_wait_render_done();
+    const volatile uint16_t* src = (const volatile uint16_t*)t;
+    for (int y = 0; y < h; y++) {
+        int ry = (int)((float)(sy - oy + y) * s_sy);
+        if (ry < 0 || ry >= 480) continue;
+        const volatile uint16_t* row = src + ry * RTT_W;
+        uint16_t* o = &g_dc_vram[((dy + y) & 511) << 10];
+        for (int x = 0; x < w; x++) {
+            int rx = (int)((float)(sx - ox + x) * s_sx);
+            if (rx < 0 || rx >= 640) continue;
+            uint16_t c = row[rx];
+            o[(dx + x) & 1023] = (uint16_t)(((c >> 10) & 31) | (c & (31 << 5)) | ((c & 31) << 10));
+        }
+    }
+    mark_blocks(dx, dy, w, h, 0);
+    int bx0 = (dx & 1023) >> 6, bx1 = ((dx + w - 1) & 1023) >> 6;
+    int by0 = (dy & 511) >> 4, by1 = ((dy + h - 1) & 511) >> 4;
+    for (int by = by0;; by = (by + 1) & 31) {
+        for (int bx = bx0;; bx = (bx + 1) & 15) { g_dc_vram_gen[by][bx]++; if (bx == bx1) break; }
+        if (by == by1) break;
+    }
+}
+
 int dc_gpu_hw_copy(int sx, int sy, int dx, int dy, int w, int h)
 {
     TRACE("[tr %u] copy %d,%d -> %d,%d %dx%d\n", s_frame, sx, sy, dx, dy, w, h);
-    if (!g_dc_pvr_on || s_soft_frames || !s_rtt || !s_scene) return 0;
+#ifdef DC_PVR_SCENELOG
+    { static int nl; if (nl < 300) { nl++; char b[128]; snprintf(b, sizeof b, "[cp %u] fbk%d %d,%d -> %d,%d %dx%d scene%d true%d\n", s_frame, s_fbk, sx, sy, dx, dy, w, h, s_scene, vram_true(sx, sy, w, h)); dbgio_write_str(b); } }
+#endif
+    if (!g_dc_pvr_on || s_soft_frames || !s_rtt) return 0;
     DcGpuDisplay d; dc_gpu_display(&d);
     const int fw = d.w > 0 ? d.w : 320, fh = d.h > 0 ? d.h : 240;
+    /* Light frames on render targets: VRAM does not have them. A copy out
+       of one (the title keeps the logo screen off screen and restores it
+       under the menu every frame) is read back from its picture. */
+    if (s_fbk) for (int k = 0; k < 2; k++) {
+        const int cur = s_scene && k == s_slot;
+        if (!cur && !s_rtt_valid[k]) continue;
+        const int ox = s_slot_o[k][0], oy = s_slot_o[k][1];
+        if (sx < ox || sy < oy || sx + w > ox + fw || sy + h > oy + fh) continue;
+        if (dx < ox + fw && dy < oy + fh && dx + w > ox && dy + h > oy) continue;   /* within the frame */
+        pvr_ptr_t t = s_rtts[s_cur[k]];
+        if (cur) { if (s_rtt_scene) rtt_split(); t = s_rtt; }
+        rtt_read_rect(t, ox, oy, sx, sy, dx, dy, w, h);
+        return 1;
+    }
+    if (!s_scene) return 0;
     /* the source lies in the frame being built, which VRAM does not have */
     if (sx < s_ox || sy < s_oy || sx + w > s_ox + fw || sy + h > s_oy + fh) return 0;
     if (vram_true(sx, sy, w, h)) return 0;
@@ -1613,6 +1718,16 @@ int dc_gpu_pvr_init(void)
 #if PVR_FEEDBACK
     s_rtts[1] = pvr_mem_malloc(RTT_W * RTT_H * 2);
     s_rtts[2] = pvr_mem_malloc(RTT_W * RTT_H * 2);
+    s_fbk = 1;
+#else
+    /* two more targets' worth, used as texture slots until lent */
+    s_lend = pvr_mem_malloc(2 * RTT_W * RTT_H * 2);
+#ifndef DC_PVR_LEND_TEST
+    if (s_lend) for (s_ntex = 0; s_ntex < LEND_SLOTS; s_ntex++) {
+        s_tex[s_ntex].tex = (uint8_t*)s_lend + s_ntex * 256 * 256 * 2;
+        s_tex[s_ntex].key = ~0u; s_tex[s_ntex].used = 0;
+    }
+#endif
 #endif
     { char b[64]; snprintf(b, sizeof b, "[pvr] rtt at %08x\n", (unsigned)(uintptr_t)s_rtt); dbgio_write_str(b); }
     pvr_set_pal_format(PVR_PAL_ARGB1555);
@@ -1626,7 +1741,7 @@ int dc_gpu_pvr_init(void)
     /* 1555 slots first: a frame of the Gear battle samples ~25 different
        8-bit pages/CLUTs and 15-bit areas, and a slot drawn from earlier in
        the frame cannot be replaced (the PowerVR draws at the end) */
-    for (s_ntex = 0; s_ntex < NTEX; s_ntex++) {
+    for (; s_ntex < NTEX; s_ntex++) {
         if (pvr_mem_available() < 1024 * 1024 + 256 * 256 * 2) break;    /* room for 4-bit pages */
         s_tex[s_ntex].tex = pvr_mem_malloc(256 * 256 * 2);
         if (!s_tex[s_ntex].tex) break;
