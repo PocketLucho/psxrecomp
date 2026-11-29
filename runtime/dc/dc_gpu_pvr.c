@@ -74,6 +74,9 @@ static uint32_t s_hdr_key = ~0u;
    sampling the frame itself. */
 static int s_filter;
 static unsigned s_prims, s_vblanks_open;
+#ifdef DC_SHLOG
+static unsigned s_shl[5], s_shl_cl;
+#endif
 static int s_bg;
 unsigned g_dc_pvr_stat[4];
 unsigned g_dc_tex_stat[8];   /* DC_LOG: cells filled, clut resets, band resets, new entries, texture_for calls, stamp_of calls */
@@ -558,6 +561,20 @@ static int buf_slot(int ox, int oy) { return ox >= 300 || oy >= 200; }
    after a heavy one is taken for heavy from the start. */
 static int s_shadow = 1;
 static unsigned s_last_prims;
+/* A shadowed frame whose picture came out (almost) black: the game draws on
+   black, so the software copy buys nothing (the prologue's text screens, a
+   few glyphs under a full-screen fade quad, ran at half speed). Shadowing
+   resumes when a frame brings a large textured picture (the title logo). */
+static int s_dark, s_big;
+static int picture_dark(int x0, int y0, int w, int h)
+{
+    unsigned lit = 0;
+    for (int j = 0; j < 24; j++) {
+        const uint16_t* row = &g_dc_vram[((y0 + j * h / 24) & 511) << 10];
+        for (int i = 0; i < 32; i++) lit += (row[(x0 + i * w / 32) & 1023] & 0x739Cu) != 0;
+    }
+    return lit < 32 * 24 / 16;
+}
 /* VRAM blocks (64x16) where the PowerVR drew something software did not:
    VRAM's copy is wrong there. Software writes (fills, uploads, copies)
    make a block right again. */
@@ -628,7 +645,12 @@ static void scene_open_ex(int ox, int oy, int cleared)
     if (s_rtt_scene) pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
     else pvr_scene_begin();
     s_rtt_split = 0; s_rtt_hit = 0;
-    s_shadow = s_last_prims <= SHADOW_MAX;
+    if (s_big) s_dark = 0;
+    s_big = 0;
+    s_shadow = s_last_prims <= SHADOW_MAX && !s_dark;
+#ifdef DC_SHLOG
+    s_shl_cl = cleared;
+#endif
     pvr_list_begin(PVR_LIST_TR_POLY);
     s_scene = 1; s_hdr_key = ~0u; s_frame++; g_dc_pvr_frame = s_frame; s_prims = 0; s_vblanks_open = 0;
     s_ox = ox; s_oy = oy;
@@ -806,6 +828,10 @@ static void scene_close(void)
     /* A light frame was drawn in software too, exactly (mask bits,
        subtraction, frame feedback): show that picture over the PowerVR's. */
     s_last_prims = s_prims;
+#ifdef DC_SHLOG
+    if (s_frame % 8 == 0) { char b[128]; snprintf(b, sizeof b, "[sh %u] dark=%d prims=%u cl=%u sh=%d tex=%u flat=%u big=%u semi=%u d15=%u\n", s_frame, s_dark, s_prims, s_shl_cl, s_shadow, s_shl[0], s_shl[1], s_shl[2], s_shl[3], s_shl[4]); dbgio_write_str(b); }
+    memset(s_shl, 0, sizeof s_shl);
+#endif
     if (s_shadow && s_prims && s_prims <= SHADOW_MAX) {
         /* the display area as the game now shows it (closing follows a
            flip), mapped to the full screen */
@@ -813,6 +839,7 @@ static void scene_close(void)
         if (d.enabled && !d.depth24 && d.w > 0 && d.h > 0) {
             s_ox = d.x; s_oy = d.y;
             blit(d.x, d.y, d.w, d.h);
+            s_dark = picture_dark(d.x, d.y, d.w, d.h);
         }
         s_bg = 3;
     }
@@ -1296,6 +1323,16 @@ int dc_gpu_hw_prim(const DcPrim* p)
 #ifdef DC_PVR_SHADOW_ALL
     ++s_prims; return 2;
 #endif
+#ifdef DC_SHLOG
+    { int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
+      for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
+      unsigned ar = (unsigned)(x1 - x0) * (unsigned)(y1 - y0); s_shl[p->tex ? 0 : 1] += ar; if (p->tex && ar > s_shl[2]) s_shl[2] = ar; if (p->semi) s_shl[3] += ar; s_shl[4] += p->depth == 2; }
+#endif
+    if (s_dark && p->tex && !s_big && s_prims < SHADOW_MAX) {
+        int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
+        for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
+        s_big = (x1 - x0) * (y1 - y0) >= 16384;
+    }
     if (++s_prims <= SHADOW_MAX && s_shadow) return 2;
     int minx = p->v[0].x, maxx = minx, miny = p->v[0].y, maxy = miny;
     for (int k = 1; k < p->n; k++) {
