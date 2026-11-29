@@ -719,7 +719,10 @@ static void scene_open_ex(int ox, int oy, int cleared)
     /* (a light frame on a render target leaves VRAM's copy marked stale:
        VRAM is used only when the game wrote the frame there since, as a
        restored copy) */
-    int ok = !cleared && !same && vram_true(ox, oy, bw, bh);
+    /* the lines the display shows: a game restoring its picture copies
+       those (224 of 240) */
+    const int vh = d.vis_h > 0 && d.vis_h < bh ? d.vis_h : bh;
+    int ok = !cleared && !same && vram_true(ox, oy, bw, vh);
     s_bg = cleared ? 0 : ok ? 2 : 1;
     /* only the render target has this frame: copies out of it go there */
     if (s_fbk) mark_blocks(ox, oy, bw, bh, 1);
@@ -1599,6 +1602,12 @@ static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, i
             o[(dx + x) & 1023] = (uint16_t)(((c >> 10) & 31) | (c & (31 << 5)) | ((c & 31) << 10));
         }
     }
+#ifdef DC_PVR_SCENELOG
+    { unsigned nz = 0; for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) nz += g_dc_vram[(((dy + y) & 511) << 10) | ((dx + x) & 1023)] != 0;
+      char b[96]; snprintf(b, sizeof b, "[rb %u] %s %d,%d %dx%d nonzero %u\n", s_frame, t == s_rtt ? "cur" : "last", sx, sy, w, h, nz); dbgio_write_str(b);
+      for (int j = 0; j < 12; j++) { char l[48]; int o = 0; for (int i = 0; i < 32; i++) { uint16_t c = g_dc_vram[(((dy + j * h / 12) & 511) << 10) | ((dx + i * w / 32) & 1023)];
+          int v = (c & 31) + ((c >> 5) & 31) + ((c >> 10) & 31); l[o++] = " .:-=+*#%@"[v * 10 / 94]; } l[o++] = '\n'; l[o] = 0; dbgio_write_str(l); } }
+#endif
     mark_blocks(dx, dy, w, h, 0);
     int bx0 = (dx & 1023) >> 6, bx1 = ((dx + w - 1) & 1023) >> 6;
     int by0 = (dy & 511) >> 4, by1 = ((dy + h - 1) & 511) >> 4;
