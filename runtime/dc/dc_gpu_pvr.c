@@ -267,6 +267,38 @@ static void fill_cells(TexEnt* e, const DcPrim* p, int b, uint32_t cols)
 static unsigned s_tstat[4][2];      /* conversions by depth: new key, refresh */
 static unsigned s_pstat[7];         /* paletted pages converted, banks loaded, fallbacks */
 #endif
+/* Small texture windows (window borders: 16x8 and 16x16 tiles) get cells
+   of 8 KB of their own instead of a 128 KB slot each: a dialog window uses
+   a dozen of them a frame, twice that with its opaque texels apart, and
+   running out of slots made later ones overwrite tiles still to be drawn. */
+#define NSMALL 48
+#define SMALL_BYTES (64 * 64 * 2)
+typedef struct { uint32_t key, win, stamp, used; pvr_ptr_t tex; } SmallEnt;
+static SmallEnt s_small[NSMALL];
+static int s_nsmall;
+static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t st)
+{
+    int victim = -1;
+    for (int i = 0; i < s_nsmall; i++) {
+        SmallEnt* e = &s_small[i];
+        if (e->key == key && e->win == win) {
+            if (e->stamp == st) { e->used = s_frame; return e->tex; }
+            if (s_frame - e->used >= 2) { victim = i; break; }     /* refresh in place */
+            continue;               /* changed but still drawn from: another cell */
+        }
+        if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_small[victim].used)) victim = i;
+    }
+    if (victim < 0) return 0;
+    SmallEnt* e = &s_small[victim];
+    convert(p, 0, 256, 0, 256);
+    uint32_t* d = (uint32_t*)e->tex;
+    const uint32_t* sp = (const uint32_t*)s_conv;
+    const int words = win_w(p) * win_h(p) / 2;
+    for (int i = 0; i < words; i += 4) { d[i] = sp[i]; d[i + 1] = sp[i + 1]; d[i + 2] = sp[i + 2]; d[i + 3] = sp[i + 3]; }
+    e->key = key; e->win = win; e->stamp = st; e->used = s_frame;
+    return e->tex;
+}
+
 static pvr_ptr_t texture_for(const DcPrim* p)
 {
 #ifdef DC_LOG
@@ -298,6 +330,10 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     }
     uint32_t st = 0;
     if (!banded) st = stamp_of((int)p->tp_x, tw, (int)p->tp_y, 256) * 31u + cs;
+    if (!banded && depth != 3 && win_w(p) * win_h(p) * 2 <= SMALL_BYTES && s_nsmall) {
+        pvr_ptr_t t = small_for(p, key, win, st);
+        if (t) return t;
+    }
     int victim = -1;
     for (int i = s_tex0; i < s_ntex; i++) {
         TexEnt* e = &s_tex[i];
@@ -1108,6 +1144,10 @@ static int frame_area(int x0, int y0, int x1, int y1)
     return w * 4 >= d.w * 3 && h * 4 >= d.h * 3 && w * 4 <= d.w * 5 && h * 4 <= d.h * 5;
 }
 
+#ifdef DC_PRIMLOG
+static char s_plring[4096][192] __attribute__((used)); static unsigned s_plnl;
+static char* pl_line(void) { if (!s_plnl) memcpy(s_plring[0], "PLRING>>", 8); s_plnl++; return s_plring[1 + s_plnl % 4095]; }
+#endif
 /* ---- primitives --------------------------------------------------------- */
 static void send_header(const DcPrim* p, pvr_ptr_t tex)
 {
@@ -1283,10 +1323,15 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     DcPrim a = *p; a.semi_mode = 5;
     /* textured: only STP texels are subtracted, the others are drawn opaque */
     const int split = p->tex && !rtt;
-    /* untextured gouraud (the dialog windows): half as dark, as asked,
-       lighter than the PlayStation's B - F; flat ones (the title menu's
-       dimming) as they are */
-    if (!p->tex && p->gouraud) for (int k = 0; k < a.n; k++) { a.v[k].r >>= 1; a.v[k].g >>= 1; a.v[k].b >>= 1; }
+    /* untextured windows (dialogs): half as dark, as asked, lighter than
+       the PlayStation's B - F; whole-screen ones (the title menu's
+       dimming, fades) as they are */
+    int wx0 = p->v[0].x, wx1 = wx0, wy0 = p->v[0].y, wy1 = wy0;
+    for (int k = 1; k < p->n; k++) {
+        wx0 = p->v[k].x < wx0 ? p->v[k].x : wx0; wx1 = p->v[k].x > wx1 ? p->v[k].x : wx1;
+        wy0 = p->v[k].y < wy0 ? p->v[k].y : wy0; wy1 = p->v[k].y > wy1 ? p->v[k].y : wy1;
+    }
+    if (!p->tex && (wx1 - wx0 < 300 || wy1 - wy0 < 200)) for (int k = 0; k < a.n; k++) { a.v[k].r >>= 1; a.v[k].g >>= 1; a.v[k].b >>= 1; }
     emit_prim1(&q, 0, atx, aty, xf);
     s_clmask = split;
     emit_prim1(&a, rtt, atx, aty, xf);
@@ -1336,6 +1381,13 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 #endif
         }
         if (!done) { tex = p->tex ? texture_for(p) : 0; send_header(p, tex); }
+#ifdef DC_PRIMLOG
+        if (s_frame % 30 == 0 && p->tex && !done && win_w(p) < 256) {
+            const volatile uint16_t* t = (const volatile uint16_t*)tex; char* b = pl_line(); int o = 0;
+            o += snprintf(b, 192, "[tx %u #%u] tex%08x m%d s%d/%d tw%d,%d@%d,%d hdr%08x:", s_frame, s_plnl, (unsigned)(uintptr_t)tex, s_clmask, p->semi, p->semi_mode, p->tw_w, p->tw_h, p->tw_u0, p->tw_v0, s_hdr_key);
+            for (int i = 0; i < 16 && o < 180; i++) o += snprintf(b + o, 192 - o, "%04x", t[i]);
+        }
+#endif
     }
     uint32_t a = 255;
     if (p->semi) a = p->semi_mode == 0 ? 128 : p->semi_mode == 3 ? 64 : 255;
@@ -1407,12 +1459,15 @@ int dc_gpu_hw_prim(const DcPrim* p)
 {
     if (!g_dc_pvr_on) return 0;
 #ifdef DC_PRIMLOG
-    if (s_frame % 150 == 0) { static unsigned nl; if (nl < 20000) { nl++;
+    /* window prims, kept in RAM (a ring of lines after a marker) for a RAM dump */
+    if (s_frame % 30 == 0 && ((p->semi && p->semi_mode == 2) || (p->tex && p->tp_x >= 896 && p->tp_y < 256))) {
         int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
         for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
-        char b[200]; snprintf(b, sizeof b, "[pl %u] n%d t%d d%d s%d/%d g%d raw%d %d,%d-%d,%d c%02x%02x%02x c3%02x%02x%02x tp%u,%u clut%u,%u uv%d,%d clip%d,%d-%d,%d\n", s_frame, p->n, p->tex, p->depth, p->semi, p->semi_mode, p->gouraud, p->raw,
-                 x0, y0, x1, y1, p->v[0].r, p->v[0].g, p->v[0].b, p->v[p->n-1].r, p->v[p->n-1].g, p->v[p->n-1].b, p->tp_x, p->tp_y, p->clut_x, p->clut_y, p->v[0].u, p->v[0].v, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
-        dbgio_write_str(b); } }
+        char* b = pl_line();
+        snprintf(b, 192, "[pl %u #%u] n%d t%d d%d s%d/%d g%d raw%d %d,%d-%d,%d c%02x%02x%02x tp%u,%u clut%u,%u uv%d,%d/%d,%d/%d,%d/%d,%d tw%d,%d@%d,%d clip%d,%d-%d,%d\n", s_frame, s_plnl, p->n, p->tex, p->depth, p->semi, p->semi_mode, p->gouraud, p->raw,
+                 x0, y0, x1, y1, p->v[0].r, p->v[0].g, p->v[0].b, p->tp_x, p->tp_y, p->clut_x, p->clut_y,
+                 p->v[0].u, p->v[0].v, p->v[1].u, p->v[1].v, p->v[2].u, p->v[2].v, p->v[3].u, p->v[3].v, p->tw_w, p->tw_h, p->tw_u0, p->tw_v0, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
+    }
 #endif
     int rtt = 0, atx = (int)p->tp_x, aty = (int)p->tp_y;
     const int near = page_near_frame(p);
@@ -1761,6 +1816,11 @@ int dc_gpu_pvr_init(void)
     /* 1555 slots first: a frame of the Gear battle samples ~25 different
        8-bit pages/CLUTs and 15-bit areas, and a slot drawn from earlier in
        the frame cannot be replaced (the PowerVR draws at the end) */
+    {   pvr_ptr_t pool = pvr_mem_malloc(NSMALL * SMALL_BYTES);
+        if (pool) for (s_nsmall = 0; s_nsmall < NSMALL; s_nsmall++) {
+            s_small[s_nsmall].tex = (uint8_t*)pool + s_nsmall * SMALL_BYTES;
+            s_small[s_nsmall].key = ~0u; s_small[s_nsmall].used = 0;
+        } }
     for (; s_ntex < NTEX; s_ntex++) {
         if (pvr_mem_available() < 1024 * 1024 + 256 * 256 * 2) break;    /* room for 4-bit pages */
         s_tex[s_ntex].tex = pvr_mem_malloc(256 * 256 * 2);
