@@ -169,26 +169,38 @@ static inline int64_t mac_fast(Op* o, int i, int64_t v)
     if ((uint64_t)(v + 0x80000000000LL) >> 44) return mac_chk(o, i, v);
     return v;
 }
-/* Perspective divide results for the current projection distance H, filled
-   as depths come up (bit 31: known, bit 30: overflow). Reset when H changes. */
-static uint32_t s_div[0x10000];
-static uint16_t s_div_h;
-static int s_div_ok;
+/* Perspective divide results, cached per projection distance H. Games
+   switch H between a few values in a frame (field, characters, effects), so
+   two tables are kept, each tagged with its H. An entry holds the table's
+   generation in bits 18-31, the overflow flag in bit 17 and the quotient
+   (at most 0x1FFFF) below: retagging a table only bumps its generation,
+   instead of clearing 256 KB. */
+static uint32_t s_div[2][0x10000];
+static uint16_t s_div_h[2];
+static uint32_t s_div_gen[2] = { 1, 1 };
+static int s_div_last;
 static inline uint32_t gte_div(uint16_t h, uint16_t z, int* overflow)
 {
-    if (__builtin_expect(h != s_div_h || !s_div_ok, 0)) {
-        memset(s_div, 0, sizeof s_div);
-        s_div_h = h; s_div_ok = 1;
+    int t = s_div_last;
+    if (__builtin_expect(s_div_h[t] != h, 0)) {
+        t ^= 1;
+        if (s_div_h[t] != h) {
+            /* retag the table used less recently */
+            s_div_h[t] = h;
+            if (++s_div_gen[t] == 0x4000u) { memset(s_div[t], 0, sizeof s_div[t]); s_div_gen[t] = 1; }
+        }
+        s_div_last = t;
     }
-    uint32_t e = s_div[z];
-    if (__builtin_expect(!(e & 0x80000000u), 0)) {
+    const uint32_t g = s_div_gen[t] << 18;
+    uint32_t e = s_div[t][z];
+    if (__builtin_expect((e & 0xFFFC0000u) != g, 0)) {
         int ov = 0;
         uint32_t q = (uint32_t)psx_gte_divide(h, z, &ov);
-        e = 0x80000000u | (ov ? 0x40000000u : 0) | q;
-        s_div[z] = e;
+        e = g | (ov ? 0x20000u : 0) | (q & 0x1FFFFu);
+        s_div[t][z] = e;
     }
-    *overflow = (e >> 30) & 1;
-    return e & 0x3FFFFFFFu;
+    *overflow = (e >> 17) & 1;
+    return e & 0x1FFFFu;
 }
 
 static void rtp_m(CPUState* cpu, Op* o, const int16_t m[3][3], const int64_t t12[3], int small_t, int n, int last)
@@ -197,7 +209,31 @@ static void rtp_m(CPUState* cpu, Op* o, const int16_t m[3][3], const int64_t t12
     int32_t z12, ir1, ir2;
     const int32_t lo = o->lm ? 0 : -0x8000;
     uint32_t fl = 0;
-    if (small_t && (uint32_t)(v0 + 0x2000) < 0x4000 && (uint32_t)(v1 + 0x2000) < 0x4000 && (uint32_t)(v2 + 0x2000) < 0x4000) {
+    const int32_t tx = (int32_t)(t12[0] >> 12), ty = (int32_t)(t12[1] >> 12), tz = (int32_t)(t12[2] >> 12);
+    if (__builtin_expect((uint32_t)(v0 + 0x4000) < 0x8000 && (uint32_t)(v1 + 0x4000) < 0x8000 &&
+                         (uint32_t)(v2 + 0x4000) < 0x8000 && (uint32_t)(tx + 0x40000000) < 0x80000000u &&
+                         (uint32_t)(ty + 0x40000000) < 0x80000000u && (uint32_t)(tz + 0x40000000) < 0x80000000u, 1)) {
+        /* |V| < 2^14: each matrix row product fits in 32 bits. The MAC is
+           T*0x1000 + P; since T*0x1000 has no low bits, (MAC >> 12) is
+           T + (P >> 12) and the low 32 bits of the MAC are (T << 12) + P, so
+           everything stays in 32-bit arithmetic. |T| < 2^30 keeps the 44-bit
+           accumulator from overflowing. */
+        const int32_t p0 = m[0][0] * v0 + m[0][1] * v1 + m[0][2] * v2;
+        const int32_t p1 = m[1][0] * v0 + m[1][1] * v1 + m[1][2] * v2;
+        const int32_t p2 = m[2][0] * v0 + m[2][1] * v1 + m[2][2] * v2;
+        int32_t m1, m2, m3;
+        if (o->sf) { m1 = tx + (p0 >> 12); m2 = ty + (p1 >> 12); m3 = tz + (p2 >> 12); z12 = m3; }
+        else {
+            m1 = (int32_t)(((uint32_t)tx << 12) + (uint32_t)p0);
+            m2 = (int32_t)(((uint32_t)ty << 12) + (uint32_t)p1);
+            m3 = (int32_t)(((uint32_t)tz << 12) + (uint32_t)p2);
+            z12 = tz + (p2 >> 12);
+        }
+        D(25) = (uint32_t)m1; D(26) = (uint32_t)m2; D(27) = (uint32_t)m3;
+        ir1 = m1 < lo ? (fl |= F_IR1, lo) : m1 > 0x7FFF ? (fl |= F_IR1, 0x7FFF) : m1;
+        ir2 = m2 < lo ? (fl |= F_IR2, lo) : m2 > 0x7FFF ? (fl |= F_IR2, 0x7FFF) : m2;
+        D(11) = (uint32_t)(m3 < lo ? lo : m3 > 0x7FFF ? 0x7FFF : m3);
+    } else if (small_t && (uint32_t)(v0 + 0x2000) < 0x4000 && (uint32_t)(v1 + 0x2000) < 0x4000 && (uint32_t)(v2 + 0x2000) < 0x4000) {
         /* |T| < 2^17 and |V| < 2^13: the sums stay under 2^31, so 32-bit
            arithmetic is exact and no MAC overflow is possible */
         const int32_t a0 = (int32_t)t12[0] + m[0][0] * v0 + m[0][1] * v1 + m[0][2] * v2;
@@ -310,6 +346,69 @@ static void nc(CPUState* cpu, Op* o, int n, int mode)
     finish_color(cpu, o, mode);
 }
 
+/* RTPS/RTPT for the usual ranges, |V| < 2^14 and |T| < 2^30: every MAC is
+   T*0x1000 + P with P a 32-bit row product, so (MAC >> 12) = T + (P >> 12)
+   and the low 32 bits are (T << 12) + P (see rtp_m). Results, flags and
+   FIFOs are the same as rtp(); returns 0 (nothing written) when an input
+   falls outside, and rtp() takes the command. Kept separate and small so
+   the compiler holds the matrix in registers. */
+static int rtp_fast(CPUState* cpu, Op* o, int count)
+{
+    const int32_t tx = (int32_t)C(5), ty = (int32_t)C(6), tz = (int32_t)C(7);
+    if ((uint32_t)(tx + 0x40000000) >= 0x80000000u || (uint32_t)(ty + 0x40000000) >= 0x80000000u ||
+        (uint32_t)(tz + 0x40000000) >= 0x80000000u) return 0;
+    for (int k = 0; k < count; k++) {
+        const uint32_t xy = D(2 * k), z = D(2 * k + 1);
+        if ((uint32_t)((int32_t)(int16_t)xy + 0x4000) >= 0x8000u || (uint32_t)(((int32_t)xy >> 16) + 0x4000) >= 0x8000u ||
+            (uint32_t)((int32_t)(int16_t)z + 0x4000) >= 0x8000u) return 0;
+    }
+    const uint32_t c0 = C(0), c1 = C(1), c2 = C(2), c3 = C(3), c4 = C(4);
+    const int32_t m00 = (int16_t)c0, m01 = (int32_t)c0 >> 16, m02 = (int16_t)c1;
+    const int32_t m10 = (int32_t)c1 >> 16, m11 = (int16_t)c2, m12 = (int32_t)c2 >> 16;
+    const int32_t m20 = (int16_t)c3, m21 = (int32_t)c3 >> 16, m22 = (int16_t)c4;
+    const int sf = o->sf;
+    const int32_t lo = o->lm ? 0 : -0x8000;
+    const uint16_t h = (uint16_t)C(26);
+    uint32_t fl = 0, q = 0;
+    for (int k = 0; k < count; k++) {
+        const uint32_t xy = D(2 * k);
+        const int32_t v0 = (int16_t)xy, v1 = (int32_t)xy >> 16, v2 = (int16_t)D(2 * k + 1);
+        const int32_t p0 = m00 * v0 + m01 * v1 + m02 * v2;
+        const int32_t p1 = m10 * v0 + m11 * v1 + m12 * v2;
+        const int32_t p2 = m20 * v0 + m21 * v1 + m22 * v2;
+        const int32_t z12 = tz + (p2 >> 12);
+        int32_t a0, a1, a2;
+        if (sf) { a0 = tx + (p0 >> 12); a1 = ty + (p1 >> 12); a2 = z12; }
+        else {
+            a0 = (int32_t)(((uint32_t)tx << 12) + (uint32_t)p0);
+            a1 = (int32_t)(((uint32_t)ty << 12) + (uint32_t)p1);
+            a2 = (int32_t)(((uint32_t)tz << 12) + (uint32_t)p2);
+        }
+        D(25) = (uint32_t)a0; D(26) = (uint32_t)a1; D(27) = (uint32_t)a2;
+        const int32_t ir1 = a0 < lo ? (fl |= F_IR1, lo) : a0 > 0x7FFF ? (fl |= F_IR1, 0x7FFF) : a0;
+        const int32_t ir2 = a1 < lo ? (fl |= F_IR2, lo) : a1 > 0x7FFF ? (fl |= F_IR2, 0x7FFF) : a1;
+        D(9) = (uint32_t)ir1; D(10) = (uint32_t)ir2;
+        D(11) = (uint32_t)(a2 < lo ? lo : a2 > 0x7FFF ? 0x7FFF : a2);
+        if (z12 < -0x8000 || z12 > 0x7FFF) fl |= F_IR3;
+        const uint16_t sz = z12 < 0 ? (fl |= F_SZ3, 0) : z12 > 0xFFFF ? (fl |= F_SZ3, 0xFFFF) : (uint16_t)z12;
+        D(16) = D(17); D(17) = D(18); D(18) = D(19); D(19) = sz;
+        int ov;
+        q = gte_div(h, sz, &ov);
+        if (ov) fl |= F_DIV;
+        int32_t sx = (int32_t)(((int64_t)(int32_t)q * ir1 + (int32_t)C(24)) >> 16);
+        int32_t sy = (int32_t)(((int64_t)(int32_t)q * ir2 + (int32_t)C(25)) >> 16);
+        if (sx < -0x400) { fl |= F_SX2; sx = -0x400; } else if (sx > 0x3FF) { fl |= F_SX2; sx = 0x3FF; }
+        if (sy < -0x400) { fl |= F_SY2; sy = -0x400; } else if (sy > 0x3FF) { fl |= F_SY2; sy = 0x3FF; }
+        D(12) = D(13); D(13) = D(14);
+        D(14) = ((uint32_t)(uint16_t)sx) | ((uint32_t)(uint16_t)sy << 16);
+    }
+    o->flag |= fl;
+    const int64_t dq = (int64_t)(int16_t)C(27) * (int32_t)q + (int32_t)C(28);
+    set_mac0(cpu, o, dq);
+    set_ir0(cpu, o, dq >> 12);
+    return 1;
+}
+
 /* ---- command entry ---- */
 void gte_execute_at(CPUState* cpu, uint32_t cmd, uint32_t pc)
 {
@@ -318,8 +417,8 @@ void gte_execute_at(CPUState* cpu, uint32_t cmd, uint32_t pc)
     Op o = { 0, (cmd & (1u << 19)) ? 12 : 0, (cmd & (1u << 10)) ? 1 : 0 };
     Op* op = &o;
     switch (cmd & 0x3F) {
-    case 0x01: rtp(cpu, op, 0, 1); break;                                   /* RTPS */
-    case 0x30: rtp(cpu, op, 0, 3); break;                                   /* RTPT */
+    case 0x01: if (!rtp_fast(cpu, op, 1)) rtp(cpu, op, 0, 1); break;                                   /* RTPS */
+    case 0x30: if (!rtp_fast(cpu, op, 3)) rtp(cpu, op, 0, 3); break;                                   /* RTPT */
     case 0x06: {                                                            /* NCLIP */
         int64_t x0 = lo16(D(12)), y0 = hi16(D(12)), x1 = lo16(D(13)), y1 = hi16(D(13));
         int64_t x2 = lo16(D(14)), y2 = hi16(D(14));

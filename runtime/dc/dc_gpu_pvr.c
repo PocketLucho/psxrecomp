@@ -507,8 +507,9 @@ static void blit(int x, int y, int w, int h);
 /* Light frames used to be drawn in software as well (SHADOW_MAX prims or
    fewer), so VRAM kept a true copy for games that draw over the previous
    picture (the title menu over the logo). That made text screens 3x slower,
-   so by default everything is left to the PowerVR (SHADOW_MAX 0); the title
-   menu then loses its background. -DSHADOW_MAX=96 restores the old way.
+   so now only frames of at most 40 prims (the title logo) are shadowed:
+   the title menu keeps the logo behind it and text screens stay on the
+   PowerVR. -DSHADOW_MAX=96 restores the old way, 0 turns it off.
    DC_PVR_FEEDBACK renders every frame into a render target and starts a
    frame the game did not clear from the last picture of the same buffer:
    work in progress. Its three 1 MB targets leave only 7 texture slots
@@ -519,7 +520,7 @@ static void blit(int x, int y, int w, int h);
 #define PVR_FEEDBACK 0
 #endif
 #ifndef SHADOW_MAX
-#define SHADOW_MAX 0
+#define SHADOW_MAX 40
 #endif
 /* One render target per frame buffer the game draws in (double buffering
    at 0,0 and 0,256): a frame the game does not clear continues the last one
