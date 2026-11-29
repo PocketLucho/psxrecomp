@@ -1159,14 +1159,38 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     }
     uint32_t a = 255;
     if (p->semi) a = p->semi_mode == 0 ? 128 : p->semi_mode == 3 ? 64 : 255;
+    Xf own;
+    if (!xf) {
+        /* the PowerVR draws the whole screen: a primitive reaching out of
+           its drawing area (the heat haze's tiles below a 224-line frame)
+           is cut to it */
+        int minx = p->v[0].x, maxx = minx, miny = p->v[0].y, maxy = miny;
+        for (int k = 1; k < p->n; k++) {
+            minx = p->v[k].x < minx ? p->v[k].x : minx; maxx = p->v[k].x > maxx ? p->v[k].x : maxx;
+            miny = p->v[k].y < miny ? p->v[k].y : miny; maxy = p->v[k].y > maxy ? p->v[k].y : maxy;
+        }
+        /* edges of the screen cut it anyway */
+        static float c_sx = -1.0f, c_sy = -1.0f; static int c_wx, c_wy;
+        if (s_sx != c_sx || s_sy != c_sy) { c_sx = s_sx; c_sy = s_sy; c_wx = (int)(640.0f / s_sx + 0.5f); c_wy = (int)(480.0f / s_sy + 0.5f); }
+        const int sx1 = s_ox + c_wx, sy1 = s_oy + c_wy;
+        if ((minx < p->clip_x0 && p->clip_x0 > s_ox) || (miny < p->clip_y0 && p->clip_y0 > s_oy) ||
+            (maxx > p->clip_x1 + 1 && p->clip_x1 + 1 < sx1) || (maxy > p->clip_y1 + 1 && p->clip_y1 + 1 < sy1)) {
+            own.dx = own.dy = 0;
+            own.cx0 = (float)(p->clip_x0 - s_ox) * s_sx; own.cx1 = (float)(p->clip_x1 + 1 - s_ox) * s_sx;
+            own.cy0 = (float)(p->clip_y0 - s_oy) * s_sy; own.cy1 = (float)(p->clip_y1 + 1 - s_oy) * s_sy;
+            xf = &own;
+        }
+    }
     pvr_vertex_t vb[4];
-    pvr_vertex_t* o = vb;
+    if (!xf && s_ta_n + p->n * 32 > TA_BUF) ta_flush();
+    pvr_vertex_t* o = xf ? vb : (pvr_vertex_t*)(s_ta + s_ta_n);
     float su, sv, bu = 0, bv = 0;
     if (rtt) {
         su = s_sx * (1.0f / RTT_W); sv = s_sy * (1.0f / RTT_H);
         bu = (float)(atx - s_ox) * su; bv = (float)(aty - s_oy) * sv;
     } else {
-        su = 1.0f / (float)win_w(p); sv = 1.0f / (float)win_h(p);
+        static float inv[257]; if (inv[1] == 0.0f) for (int i = 1; i <= 256; i++) inv[i] = 1.0f / (float)i;
+        su = inv[win_w(p)]; sv = inv[win_h(p)];
     }
     const float fox = (float)s_ox, foy = (float)s_oy;
     /* Filtered: the texture is the whole 256x256 page, so at a primitive's
@@ -1195,32 +1219,8 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
         o->argb = colour(p, v, a);
         o->oargb = 0;
     }
-    Xf own;
-    if (!xf) {
-        /* the PowerVR draws the whole screen: a primitive reaching out of
-           its drawing area (the heat haze's tiles below a 224-line frame)
-           is cut to it */
-        int minx = p->v[0].x, maxx = minx, miny = p->v[0].y, maxy = miny;
-        for (int k = 1; k < p->n; k++) {
-            minx = p->v[k].x < minx ? p->v[k].x : minx; maxx = p->v[k].x > maxx ? p->v[k].x : maxx;
-            miny = p->v[k].y < miny ? p->v[k].y : miny; maxy = p->v[k].y > maxy ? p->v[k].y : maxy;
-        }
-        /* edges of the screen cut it anyway */
-        const int sx1 = s_ox + (int)(640.0f / s_sx + 0.5f), sy1 = s_oy + (int)(480.0f / s_sy + 0.5f);
-        if ((minx < p->clip_x0 && p->clip_x0 > s_ox) || (miny < p->clip_y0 && p->clip_y0 > s_oy) ||
-            (maxx > p->clip_x1 + 1 && p->clip_x1 + 1 < sx1) || (maxy > p->clip_y1 + 1 && p->clip_y1 + 1 < sy1)) {
-            own.dx = own.dy = 0;
-            own.cx0 = (float)(p->clip_x0 - s_ox) * s_sx; own.cx1 = (float)(p->clip_x1 + 1 - s_ox) * s_sx;
-            own.cy0 = (float)(p->clip_y0 - s_oy) * s_sy; own.cy1 = (float)(p->clip_y1 + 1 - s_oy) * s_sy;
-            xf = &own;
-        }
-    }
-    if (!xf) {
-        if (s_ta_n + p->n * 32 > TA_BUF) ta_flush();
-        memcpy(s_ta + s_ta_n, vb, (size_t)p->n * 32u); s_ta_n += p->n * 32;
-        return;
-    }
-    emit_clipped(vb, p->n, xf);
+    if (!xf) s_ta_n += p->n * 32;
+    if (xf) emit_clipped(vb, p->n, xf);
 }
 
 int dc_gpu_hw_prim(const DcPrim* p)

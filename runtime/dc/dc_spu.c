@@ -111,6 +111,9 @@ unsigned g_dc_adsr_stat[16];   /* steps by phase*2+log, calls, adsr_calc */
 #endif
 static inline void adsr_run(int i, Voice* v)
 {
+#ifdef DC_LOG
+    g_dc_adsr_stat[11]++;
+#endif
     if (!v->cok) adsr_calc(i, v);
     v->adiv += (uint32_t)v->cdiv;
     if (!(v->adiv & 0x8000u)) return;
@@ -337,31 +340,42 @@ static void adsr_advance(int i, Voice* v, uint32_t n)
     g_dc_adsr_stat[8]++;
 #endif
     while (n) {
+#ifdef DC_LOG
+        g_dc_adsr_stat[13]++;
+#endif
         if (!v->cok) adsr_calc(i, v);
         if (v->cdiv <= 0) return;
-        if (v->cdiv == 0x8000 && v->adsr != ATK) {
-            /* a step every sample: for exponential decrease (the usual decay
-               and release) the step is env * k >> 15, stepped here in a
-               tight loop instead of recomputing the envelope each sample */
+        if (v->adsr != ATK) {
+            /* exponential decrease (the usual decay and release): the step is
+               env * k >> 15 every `period` samples, the divider not depending
+               on the level; stepped here in a tight loop instead of
+               recomputing the envelope at each step */
             const uint32_t raw = (uint32_t)vreg(i, 4) | ((uint32_t)vreg(i, 5) << 16);
             int speed, logm;
             if (v->adsr == DEC) { speed = (int)((raw >> 4) & 15) << 2; logm = 1; }
             else if (v->adsr == SUS) { speed = (int)((raw >> 22) & 0x7F); logm = (raw >> 31) & 1; if (!((raw >> 30) & 1)) logm = 0; }
             else { speed = (int)((raw >> 16) & 31) << 2; logm = (raw >> 21) & 1; }
             if (logm) {
+                const uint32_t cdiv = (uint32_t)v->cdiv;
+                uint32_t need = (0x8000u - (v->adiv & 0x7FFFu) + cdiv - 1u) / cdiv;
+                if (need > n) { v->adiv += n * cdiv; return; }
+                const uint32_t period = (0x8000u + cdiv - 1u) / cdiv;
                 int32_t k = ~(7 - (speed & 3));
                 if (speed < 0x2C) k = (int32_t)((uint32_t)k << ((0x2F - speed) >> 2));
                 const uint16_t sl = (uint16_t)(((raw & 15) + 1) << 11);
                 const uint8_t ph = v->adsr;
                 uint16_t e = v->env;
-                while (n) {
+                for (;;) {
+#ifdef DC_LOG
+                    g_dc_adsr_stat[12]++;
+#endif
+                    n -= need; need = period;
                     uint16_t ne = (uint16_t)((int)e + (((int16_t)e * k) >> 15));
                     if (ne & 0x8000u) ne = 0;
-                    n--;
                     const int held = ne == e;
                     e = ne;
                     if (ph == DEC && e < sl) { v->adsr = SUS; break; }
-                    if (held || e == 0) break;          /* held: the general path skips ahead */
+                    if (held || e == 0 || n < period) break;   /* held: the general path skips ahead */
                 }
                 v->env = e; v->adiv = 0; v->cok = 0;
                 if (v->adsr == REL && v->env == 0) return;
@@ -638,6 +652,15 @@ static void render(unsigned n)
  * write that changes what is playing. */
 static void dc_spu_tick_(void);
 void dc_spu_tick(void) { DC_PHASE(DC_PH_SPU); dc_spu_tick_(); DC_PHASE_END(); }
+/* From the I/O poll, which runs many times a frame: with AICA voices only
+   every 4 ms (envelopes and volumes are sent per tick, not per sample).
+   Register writes that need the state up to date call dc_spu_tick. */
+static void spu_tick_within(uint32_t us)
+{
+    if (s_hw == 1 && s_t0_us && dc_host_ticks_us() - s_hw_t < us) return;
+    dc_spu_tick();
+}
+void dc_spu_tick_lazy(void) { spu_tick_within(4000u); }
 static void dc_spu_tick_(void)
 {
     uint64_t now = dc_host_ticks_us();
@@ -686,8 +709,9 @@ void dc_spu_write(uint32_t p, uint16_t v)
 {
     if (p < 0x1F801C00u || p > 0x1F801DFFu) return;
     uint32_t idx = (p - 0x1F801C00u) >> 1;
-    if (p >= 0x1F801D88u && p <= 0x1F801D8Eu) dc_spu_tick();    /* KON/KOFF */
-    else if (idx < NV * 8u && (idx & 7u) == 2u) dc_spu_tick();  /* pitch */
+    /* KON/KOFF and pitch: bring the voices up to date first, unless that
+       was done less than 1 ms ago (music writes these many times a frame) */
+    if ((p >= 0x1F801D88u && p <= 0x1F801D8Eu) || (idx < NV * 8u && (idx & 7u) == 2u)) spu_tick_within(1000u);
     s_reg[idx] = v;
     if (idx < NV * 8u) {
         int vc = (int)(idx >> 3);

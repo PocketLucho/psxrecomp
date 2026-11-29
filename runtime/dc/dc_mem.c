@@ -455,7 +455,7 @@ void dc_io_poll(void)
     if (s_vbl_owed > 8) s_vbl_owed = 8;      /* after a long stall (loading) */
     if (s_vbl_owed && !(s_istat & 1u)) { s_vbl_owed--; dc_irq_raise(1u); dc_host_vblank(); dc_game_vblank(); }
     tmr_poll();
-    dc_spu_tick();
+    { void dc_spu_tick_lazy(void); dc_spu_tick_lazy(); }
     if (s_dma1_due && dc_host_ticks_us() >= s_dma1_due) { s_dma1_due = 0; s_dma1_done_t = dc_host_ticks_us(); dc_ev('D', 1, 0); dma_finish(1); }
     /* An output DMA left waiting for a decode that never comes (a movie that
      * ended between starting a slice and sending its data) would hold the

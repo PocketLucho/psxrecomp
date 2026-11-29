@@ -424,17 +424,35 @@ static uint32_t div_fill(int t, uint16_t h, uint16_t z)
     s_div[t][z] = e;
     return e;
 }
+/* Row of a matrix times a vector, three int16 pairs read from memory: the
+   registers hold them packed in hardware order (m00 m01 m02 m10 ..., and
+   VX VY VZ for a vertex), which is what SH-4's mac.w walks through. The sum
+   of three 16x16 products here stays within 32 bits (|V| < 2^14). */
+static inline __attribute__((always_inline)) int32_t dot3(const int16_t* m, const int16_t* v)
+{
+#if defined(__SH4__) || defined(__SH4_SINGLE__) || defined(__SH4_SINGLE_ONLY__) || defined(__sh__)
+    int32_t r;
+    __asm__ ("clrmac\n\tmac.w @%1+,@%2+\n\tmac.w @%1+,@%2+\n\tmac.w @%1+,@%2+\n\tsts macl,%0"
+             : "=r"(r), "+r"(m), "+r"(v)
+             : "m"(*(const int16_t(*)[3])m), "m"(*(const int16_t(*)[3])v)
+             : "mach", "macl");
+    return r;
+#else
+    return m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+#endif
+}
 static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int count)
 {
     {
-        const int32_t tx = (int32_t)C(5), ty = (int32_t)C(6), tz = (int32_t)C(7);
-        if (((uint32_t)tx + 0x40000000u) >= 0x80000000u || ((uint32_t)ty + 0x40000000u) >= 0x80000000u ||
-            ((uint32_t)tz + 0x40000000u) >= 0x80000000u) return 0;
+        /* every input in range, one test per group (the bounds are powers of two) */
+        if ((((uint32_t)C(5) + 0x40000000u) | ((uint32_t)C(6) + 0x40000000u) | ((uint32_t)C(7) + 0x40000000u)) >= 0x80000000u) return 0;
+        uint32_t r = 0;
         for (int k = 0; k < count; k++) {
             const uint32_t xy = D(2 * k), z = D(2 * k + 1);
-            if ((uint32_t)((int32_t)(int16_t)xy + 0x4000) >= 0x8000u || (uint32_t)(((int32_t)xy >> 16) + 0x4000) >= 0x8000u ||
-                (uint32_t)((int32_t)(int16_t)z + 0x4000) >= 0x8000u) return 0;
+            r |= (uint32_t)((int32_t)(int16_t)xy + 0x4000) | (uint32_t)(((int32_t)xy >> 16) + 0x4000) |
+                 (uint32_t)((int32_t)(int16_t)z + 0x4000);
         }
+        if (r >= 0x8000u) return 0;
     }
     /* divide table of this H */
     const uint16_t h = (uint16_t)C(26);
@@ -451,18 +469,31 @@ static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int
     const uint32_t g = s_div_gen[t] << 18;
     uint32_t fl = 0, e = 0;
     int32_t a0 = 0, a1 = 0, z12 = 0;
-    const int ofs_small = ((uint32_t)C(24) + 0x40000000u) < 0x80000000u && ((uint32_t)C(25) + 0x40000000u) < 0x80000000u;
+    const int32_t ofx = (int32_t)C(24), ofy = (int32_t)C(25);
+    const int ofs_small = ((uint32_t)ofx + 0x40000000u) < 0x80000000u && ((uint32_t)ofy + 0x40000000u) < 0x80000000u;
     if (count == 3) D(16) = D(19);
     else { D(16) = D(17); D(17) = D(18); D(18) = D(19); D(12) = D(13); D(13) = D(14); }
     for (int k = 0; k < count; k++) {
-        const uint32_t xy = D(2 * k);
-        const int32_t v0 = (int16_t)xy, v1 = (int32_t)xy >> 16, v2 = (int16_t)D(2 * k + 1);
-        const uint32_t c0 = C(0), c1 = C(1), c2 = C(2);
-        a0 = (int32_t)C(5) + (((int16_t)c0 * v0 + ((int32_t)c0 >> 16) * v1 + (int16_t)c1 * v2) >> 12);
-        a1 = (int32_t)C(6) + ((((int32_t)c1 >> 16) * v0 + (int16_t)c2 * v1 + ((int32_t)c2 >> 16) * v2) >> 12);
-        const uint32_t c3 = C(3);
-        z12 = (int32_t)C(7) + (((int16_t)c3 * v0 + ((int32_t)c3 >> 16) * v1 + (int16_t)C(4) * v2) >> 12);
+        const int16_t* const vk = (const int16_t*)&D(2 * k);
+        const int16_t* const mt = (const int16_t*)&C(0);
+        a0 = (int32_t)C(5) + (dot3(mt, vk) >> 12);
+        a1 = (int32_t)C(6) + (dot3(mt + 3, vk) >> 12);
+        z12 = (int32_t)C(7) + (dot3(mt + 6, vk) >> 12);
         uint32_t zz = (uint32_t)z12;
+        if (__builtin_expect(((((uint32_t)(a0 + 0x8000) | (uint32_t)(a1 + 0x8000)) < 0x10000u) & (zz < 0x8000u) & ofs_small) != 0, 1)) {
+            /* the common case: no saturation anywhere, no divide overflow,
+               32-bit screen projection; one test for each group */
+            D(count == 3 ? 17 + k : 19) = zz;
+            e = tab[zz];
+            const int32_t q = (int32_t)(e & 0x1FFFFu);
+            if (__builtin_expect((e & 0xFFFE0000u) == g && q < 0x8000, 1)) {
+                const int32_t sx = (q * a0 + ofx) >> 16, sy = (q * a1 + ofy) >> 16;
+                if (__builtin_expect(((uint32_t)(sx + 0x400) | (uint32_t)(sy + 0x400)) < 0x800u, 1)) {
+                    D(count == 3 ? 12 + k : 14) = ((uint32_t)(uint16_t)sx) | ((uint32_t)sy << 16);
+                    continue;
+                }
+            }
+        }
         if (__builtin_expect(zz >= 0x8000u, 0)) {
             if (z12 < -0x8000 || z12 > 0x7FFF) fl |= F_IR3;
             if (z12 < 0) { fl |= F_SZ3; zz = 0; } else if (z12 > 0xFFFF) { fl |= F_SZ3; zz = 0xFFFF; }

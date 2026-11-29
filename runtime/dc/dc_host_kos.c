@@ -556,7 +556,7 @@ static void hud_update(const DcGpuDisplay* d)
       dc_host_log(b);
       { extern unsigned g_dc_gte_cmd[64]; dc_host_log("[gtecmd]"); for (int i = 0; i < 64; i++) if (g_dc_gte_cmd[i]) { snprintf(b, sizeof b, " %02X:%u", i, g_dc_gte_cmd[i]); dc_host_log(b); g_dc_gte_cmd[i] = 0; } dc_host_log("\n"); }
       { extern unsigned g_dc_tex_stat[8]; snprintf(b, sizeof b, "[tex] cells=%u clutreset=%u bandreset=%u new=%u calls=%u stamps=%u\n", g_dc_tex_stat[0], g_dc_tex_stat[1], g_dc_tex_stat[2], g_dc_tex_stat[3], g_dc_tex_stat[4], g_dc_tex_stat[5]); dc_host_log(b); memset(g_dc_tex_stat, 0, sizeof g_dc_tex_stat); }
-      { extern unsigned g_dc_adsr_stat[16]; unsigned* a = g_dc_adsr_stat; snprintf(b, sizeof b, "[adsr] A%u/%u D%u/%u S%u/%u R%u/%u adv%u calc%u fast%u\n", a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10]); dc_host_log(b); memset(g_dc_adsr_stat, 0, sizeof g_dc_adsr_stat); }
+      { extern unsigned g_dc_adsr_stat[16]; unsigned* a = g_dc_adsr_stat; snprintf(b, sizeof b, "[adsr] A%u/%u D%u/%u S%u/%u R%u/%u adv%u calc%u fast%u run%u tight%u loop%u\n", a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13]); dc_host_log(b); memset(g_dc_adsr_stat, 0, sizeof g_dc_adsr_stat); }
       g0 = g_dc_stats.gte_ops; d0 = g_dc_stats.dispatches; w0 = g_dc_stats.gp0_words; }
 #endif
     g_dc_hud_gen++;
