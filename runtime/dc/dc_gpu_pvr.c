@@ -738,7 +738,9 @@ static void scene_open_ex(int ox, int oy, int cleared)
       for (int j = 0; j < 12; j++) { char l[48]; int o = 0; for (int i = 0; i < 32; i++) { uint16_t c = g_dc_vram[(((oy + j * vh / 12) & 511) << 10) | ((ox + i * bw / 32) & 1023)];
           int v = (c & 31) + ((c >> 5) & 31) + ((c >> 10) & 31); l[o++] = " .:-=+*#%@"[v * 10 / 94]; } l[o++] = '\n'; l[o] = 0; dbgio_write_str(l); } }
 #endif
-    if (ok) blit(ox, oy, d.w > 0 ? d.w : 320, d.h > 0 ? d.h : 240);
+    /* only the lines the display shows: below them VRAM holds other data
+       (the prologue's text screens), black on a TV */
+    if (ok) blit(ox, oy, bw, s_fbk ? vh : bh);
     else if (prev) { rtt_quad_of(s_rtts[s_cur[s_slot]]); s_bg = 4; }
 }
 
