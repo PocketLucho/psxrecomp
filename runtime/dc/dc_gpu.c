@@ -410,11 +410,38 @@ static void rectangle(const uint32_t* w)
 }
 
 /* ---------------------------------------------------------------- lines */
+/* A line for the hardware renderer: a quad one pixel thick along its
+   longer axis (window borders are lines; drawn only into VRAM they never
+   showed on the PowerVR's picture). 1 when the host drew it alone. */
+static int line_hw(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, int gouraud, int semi)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    if ((adx >= ady && dx < 0) || (ady > adx && dy < 0)) {
+        int t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t;
+        uint32_t c = c0; c0 = c1; c1 = c;
+    }
+    DcPrim p;
+    memset(&p, 0, sizeof p);
+    p.n = 4; p.semi = semi; p.semi_mode = (G.texpage >> 5) & 3; p.gouraud = gouraud;
+    p.clip_x0 = G.clip_x0; p.clip_y0 = G.clip_y0; p.clip_x1 = G.clip_x1; p.clip_y1 = G.clip_y1;
+    p.tw_w = p.tw_h = 256;
+    int ex = adx >= ady ? 1 : 0, ey = 1 - ex;    /* the far end includes its pixel */
+    const int vx[4] = {x0, x1 + ex, x0 + ey, x1 + 1}, vy[4] = {y0, y1 + ey, y0 + ex, y1 + 1};
+    const uint32_t vc[4] = {c0, c1, c0, c1};
+    for (int k = 0; k < 4; k++) {
+        p.v[k].x = vx[k]; p.v[k].y = vy[k];
+        p.v[k].r = vc[k] & 0xFF; p.v[k].g = (vc[k] >> 8) & 0xFF; p.v[k].b = (vc[k] >> 16) & 0xFF;
+    }
+    return dc_gpu_hw_prim(&p) == 1;
+}
+
 static void line(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, int gouraud, int semi)
 {
     int dx = x1 - x0, dy = y1 - y0;
     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
     if (adx > 1023 || ady > 511) return;
+    if (line_hw(x0, y0, c0, x1, y1, c1, gouraud, semi)) return;
     int n = adx > ady ? adx : ady;
     int mode = (G.texpage >> 5) & 3;
     vram_touch(x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, adx + 1, ady + 1);
