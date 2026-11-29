@@ -409,11 +409,113 @@ static int rtp_fast(CPUState* cpu, Op* o, int count)
     return 1;
 }
 
+#ifdef DC_LOG
+unsigned g_dc_gte_cmd[64];
+#endif
+/* RTPS/RTPT with sf=1, lm=0 (the form games use), called straight from
+   generated code (dc_target.h). Same results as rtp_fast, but only what the
+   command leaves behind is stored: the screen and depth FIFOs and the last
+   vertex's MAC/IR. The divide table of H is looked up once. */
+static uint32_t div_fill(int t, uint16_t h, uint16_t z)
+{
+    int ov = 0;
+    uint32_t q = (uint32_t)psx_gte_divide(h, z, &ov);
+    uint32_t e = (s_div_gen[t] << 18) | (ov ? 0x20000u : 0) | (q & 0x1FFFFu);
+    s_div[t][z] = e;
+    return e;
+}
+static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int count)
+{
+    {
+        const int32_t tx = (int32_t)C(5), ty = (int32_t)C(6), tz = (int32_t)C(7);
+        if ((uint32_t)(tx + 0x40000000) >= 0x80000000u || (uint32_t)(ty + 0x40000000) >= 0x80000000u ||
+            (uint32_t)(tz + 0x40000000) >= 0x80000000u) return 0;
+        for (int k = 0; k < count; k++) {
+            const uint32_t xy = D(2 * k), z = D(2 * k + 1);
+            if ((uint32_t)((int32_t)(int16_t)xy + 0x4000) >= 0x8000u || (uint32_t)(((int32_t)xy >> 16) + 0x4000) >= 0x8000u ||
+                (uint32_t)((int32_t)(int16_t)z + 0x4000) >= 0x8000u) return 0;
+        }
+    }
+    /* divide table of this H */
+    const uint16_t h = (uint16_t)C(26);
+    int t = s_div_last;
+    if (__builtin_expect(s_div_h[t] != h, 0)) {
+        t ^= 1;
+        if (s_div_h[t] != h) {
+            s_div_h[t] = h;
+            if (++s_div_gen[t] == 0x4000u) { memset(s_div[t], 0, sizeof s_div[t]); s_div_gen[t] = 1; }
+        }
+        s_div_last = t;
+    }
+    const uint32_t* const tab = s_div[t];
+    const uint32_t g = s_div_gen[t] << 18;
+    uint32_t fl = 0, e = 0;
+    int32_t a0 = 0, a1 = 0, z12 = 0;
+    if (count == 3) D(16) = D(19);
+    else { D(16) = D(17); D(17) = D(18); D(18) = D(19); D(12) = D(13); D(13) = D(14); }
+    for (int k = 0; k < count; k++) {
+        const uint32_t xy = D(2 * k);
+        const int32_t v0 = (int16_t)xy, v1 = (int32_t)xy >> 16, v2 = (int16_t)D(2 * k + 1);
+        const uint32_t c0 = C(0), c1 = C(1), c2 = C(2);
+        a0 = (int32_t)C(5) + (((int16_t)c0 * v0 + ((int32_t)c0 >> 16) * v1 + (int16_t)c1 * v2) >> 12);
+        a1 = (int32_t)C(6) + ((((int32_t)c1 >> 16) * v0 + (int16_t)c2 * v1 + ((int32_t)c2 >> 16) * v2) >> 12);
+        const uint32_t c3 = C(3);
+        z12 = (int32_t)C(7) + (((int16_t)c3 * v0 + ((int32_t)c3 >> 16) * v1 + (int16_t)C(4) * v2) >> 12);
+        uint32_t zz = (uint32_t)z12;
+        if (__builtin_expect(zz >= 0x8000u, 0)) {
+            if (z12 < -0x8000 || z12 > 0x7FFF) fl |= F_IR3;
+            if (z12 < 0) { fl |= F_SZ3; zz = 0; } else if (z12 > 0xFFFF) { fl |= F_SZ3; zz = 0xFFFF; }
+        }
+        D(count == 3 ? 17 + k : 19) = zz;
+        e = tab[zz];
+        if (__builtin_expect((e & 0xFFFC0000u) != g, 0)) e = div_fill(t, h, (uint16_t)zz);
+        int32_t ir1 = a0, ir2 = a1;
+        if (__builtin_expect((uint32_t)(a0 + 0x8000) >= 0x10000u, 0)) { fl |= F_IR1; ir1 = a0 < 0 ? -0x8000 : 0x7FFF; }
+        if (__builtin_expect((uint32_t)(a1 + 0x8000) >= 0x10000u, 0)) { fl |= F_IR2; ir2 = a1 < 0 ? -0x8000 : 0x7FFF; }
+        const int32_t q = (int32_t)(e & 0x1FFFFu);
+        int32_t sx = (int32_t)(((int64_t)q * ir1 + (int32_t)C(24)) >> 16);
+        int32_t sy = (int32_t)(((int64_t)q * ir2 + (int32_t)C(25)) >> 16);
+        if (__builtin_expect((uint32_t)(sx + 0x400) >= 0x800u, 0)) { fl |= F_SX2; sx = sx < 0 ? -0x400 : 0x3FF; }
+        if (__builtin_expect((uint32_t)(sy + 0x400) >= 0x800u, 0)) { fl |= F_SY2; sy = sy < 0 ? -0x400 : 0x3FF; }
+        D(count == 3 ? 12 + k : 14) = ((uint32_t)(uint16_t)sx) | ((uint32_t)sy << 16);
+        fl |= (e & 0x20000u);               /* F_DIV is bit 17 too */
+    }
+    /* last vertex: MAC and IR */
+    D(25) = (uint32_t)a0; D(26) = (uint32_t)a1; D(27) = (uint32_t)z12;
+    D(9) = (uint32_t)(a0 < -0x8000 ? -0x8000 : a0 > 0x7FFF ? 0x7FFF : a0);
+    D(10) = (uint32_t)(a1 < -0x8000 ? -0x8000 : a1 > 0x7FFF ? 0x7FFF : a1);
+    D(11) = (uint32_t)(z12 < -0x8000 ? -0x8000 : z12 > 0x7FFF ? 0x7FFF : z12);
+    const int64_t dq = (int64_t)(int16_t)C(27) * (int32_t)(e & 0x1FFFFu) + (int32_t)C(28);
+    if (dq > 0x7FFFFFFFLL) fl |= F_MAC0P; else if (dq < -0x80000000LL) fl |= F_MAC0N;
+    D(24) = (uint32_t)(int32_t)dq;
+    int64_t i0 = dq >> 12;
+    if (i0 < 0) { fl |= F_IR0; i0 = 0; } else if (i0 > 0x1000) { fl |= F_IR0; i0 = 0x1000; }
+    D(8) = (uint32_t)(int32_t)i0;
+    if (fl & 0x7F87E000u) fl |= 0x80000000u;
+    C(31) = fl;
+    return 1;
+}
+void dc_gte_rtpt(CPUState* cpu) { if (!rtp_sf(cpu, 3)) gte_execute_at(cpu, 0x0280030u, 0); }
+void dc_gte_rtps(CPUState* cpu) { if (!rtp_sf(cpu, 1)) gte_execute_at(cpu, 0x0180001u, 0); }
+void dc_gte_nclip(CPUState* cpu)
+{
+    const int32_t x0 = (int16_t)D(12), y0 = (int32_t)D(12) >> 16, x1 = (int16_t)D(13), y1 = (int32_t)D(13) >> 16;
+    const int32_t x2 = (int16_t)D(14), y2 = (int32_t)D(14) >> 16;
+    /* |coordinate| <= 0x400 after the projection clamp keeps it in 32 bits */
+    if (((uint32_t)(x0 + 0x400) | (uint32_t)(y0 + 0x400) | (uint32_t)(x1 + 0x400) | (uint32_t)(y1 + 0x400) |
+         (uint32_t)(x2 + 0x400) | (uint32_t)(y2 + 0x400)) >= 0x800u) { gte_execute_at(cpu, 0x1400006u, 0); return; }
+    D(24) = (uint32_t)(x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1));
+    C(31) = 0;
+}
+
 /* ---- command entry ---- */
 void gte_execute_at(CPUState* cpu, uint32_t cmd, uint32_t pc)
 {
     (void)pc;
     g_dc_stats.gte_ops++;
+#ifdef DC_LOG
+    { extern unsigned g_dc_gte_cmd[64]; g_dc_gte_cmd[cmd & 0x3F]++; }
+#endif
     Op o = { 0, (cmd & (1u << 19)) ? 12 : 0, (cmd & (1u << 10)) ? 1 : 0 };
     Op* op = &o;
     switch (cmd & 0x3F) {

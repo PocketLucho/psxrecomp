@@ -534,6 +534,13 @@ static void hud_update(const DcGpuDisplay* d)
     snprintf(g_dc_hud_text[1], sizeof g_dc_hud_text[1], "J%2u E%2u G%2u P%2u S%2u C%2u M%2u I%2u",
              P_(DC_PH_GAME), P_(DC_PH_WAIT), P_(DC_PH_GPU), P_(DC_PH_PVR), P_(DC_PH_SPU), P_(DC_PH_CD), P_(DC_PH_MDEC), P_(DC_PH_IRQ));
 #undef P_
+#ifdef DC_LOG
+    { static unsigned long long g0, d0, w0; char b[96];
+      snprintf(b, sizeof b, "[sec] gte=%u disp=%u gp0=%u flips=%u\n", (unsigned)(g_dc_stats.gte_ops - g0), (unsigned)(g_dc_stats.dispatches - d0), (unsigned)(g_dc_stats.gp0_words - w0), flips);
+      dc_host_log(b);
+      { extern unsigned g_dc_gte_cmd[64]; dc_host_log("[gtecmd]"); for (int i = 0; i < 64; i++) if (g_dc_gte_cmd[i]) { snprintf(b, sizeof b, " %02X:%u", i, g_dc_gte_cmd[i]); dc_host_log(b); g_dc_gte_cmd[i] = 0; } dc_host_log("\n"); }
+      g0 = g_dc_stats.gte_ops; d0 = g_dc_stats.dispatches; w0 = g_dc_stats.gp0_words; }
+#endif
     g_dc_hud_gen++;
     last = t; polls = flips = 0;
 }

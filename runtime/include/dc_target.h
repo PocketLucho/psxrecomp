@@ -70,3 +70,28 @@ int dc_irq_slow(CPUState* cpu, uint32_t pc);
 #define psx_check_interrupts_at(cpu, pc) (__builtin_expect(g_irq_pending, 0) ? dc_irq_slow(cpu, pc) : 0)
 #define psx_muldiv_stall(...) ((void)0)
 #define psx_muldiv_set(...) ((void)0)
+
+/* GTE: plain register moves are done inline and the common commands (RTPS,
+   RTPT with sf=1 lm=0, NCLIP) go straight to their handlers in dc_gte.c,
+   skipping the register switch and the command dispatch. Register numbers
+   and commands are constants in generated code; anything else takes the
+   general function. */
+void dc_gte_rtpt(CPUState* cpu);
+void dc_gte_rtps(CPUState* cpu);
+void dc_gte_nclip(CPUState* cpu);
+#define psx_cyc_lwc2_read(cpu, a) DC_FAST(uint32_t, a, dc_lw_slow)
+#define DC_GTE_K(r) (__builtin_constant_p(r) ? (unsigned)(r) & 31u : 99u)
+#define gte_write_data(cpu, r, v) \
+    ((DC_GTE_K(r) < 28u && DC_GTE_K(r) != 15u) ? (void)((cpu)->gte_data[DC_GTE_K(r)] = (uint32_t)(v)) \
+                                               : (gte_write_data)(cpu, r, v))
+#define DC_GTE_S16(k) ((k) == 1u || (k) == 3u || (k) == 5u || ((k) >= 8u && (k) <= 11u))
+#define DC_GTE_U16(k) ((k) == 7u || ((k) >= 16u && (k) <= 19u))
+#define gte_read_data(cpu, r) \
+    (DC_GTE_K(r) == 99u || DC_GTE_K(r) == 28u || DC_GTE_K(r) == 29u ? (gte_read_data)(cpu, r) : \
+     DC_GTE_S16(DC_GTE_K(r)) ? (uint32_t)(int32_t)(int16_t)(cpu)->gte_data[DC_GTE_K(r) & 31u] : \
+     DC_GTE_U16(DC_GTE_K(r)) ? (cpu)->gte_data[DC_GTE_K(r) & 31u] & 0xFFFFu : \
+     DC_GTE_K(r) == 15u ? (cpu)->gte_data[14] : (cpu)->gte_data[DC_GTE_K(r) & 31u])
+#define DC_GTE_IS(c, op) (__builtin_constant_p(c) && ((c) & 0x3Fu) == (op) && ((c) & 0x80400u) == 0x80000u)
+#define gte_execute_at(cpu, cmd, pc) \
+    (DC_GTE_IS(cmd, 0x30u) ? dc_gte_rtpt(cpu) : DC_GTE_IS(cmd, 0x01u) ? dc_gte_rtps(cpu) : \
+     (__builtin_constant_p(cmd) && ((cmd) & 0x3Fu) == 6u) ? dc_gte_nclip(cpu) : (gte_execute_at)(cpu, cmd, pc))
