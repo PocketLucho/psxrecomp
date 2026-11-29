@@ -35,7 +35,7 @@ static struct {
     uint32_t pos, end;
     const uint16_t* din;     /* decode input: guest RAM (DMA0) or M.in */
     int live;
-    uint8_t ob[768];
+    uint8_t ob[768] __attribute__((aligned(4)));
     uint32_t olen, opos;
 } M;
 
@@ -51,7 +51,7 @@ static inline int m9c(int v)
 /* One 1-D pass: o[x*8 + c] for the 8 inputs s. With the usual cosine table
  * (row 7-x is row x with the odd terms negated) half the products do: the
  * sums are the same integers, so the result is exact. */
-static int s_sym;
+static int s_sym, s_dcflat;
 static inline void pass(const int16_t* s, int16_t* o, int c, int last)
 {
     if (s_sym) {
@@ -88,12 +88,15 @@ static inline int rnd(float v) { return (int)(v + 32768.5f) - 32768; }
     if (ADD) { (o)[0] += x0_; (o)[1] += x1_; (o)[2] += x2_; (o)[3] += x3_; } \
     else { (o)[0] = x0_; (o)[1] = x1_; (o)[2] = x2_; (o)[3] = x3_; } } while (0)
 /* acc[c][x] = sum_j in[c][j] * sc[x][j] for the rows c set in nz */
-static void pass_ftrv(const float in[8][8], float acc[8][8], unsigned nz)
+/* hi: inputs 4..7 of some row are non-zero (without it their half of the
+   products is skipped: most blocks only have low frequencies) */
+static void pass_ftrv(const float in[8][8], float acc[8][8], unsigned nz, int hi)
 {
     for (int h = 0; h < 2; h++) {
         mat_load(&s_m[h][0]);
         for (int c = 0; c < 8; c++)
             if (nz >> c & 1) { const float* r = in[c]; FTRV4(r[0], r[1], r[2], r[3], acc[c] + h * 4, 0); }
+        if (!hi) continue;
         mat_load(&s_m[h][1]);
         for (int c = 0; c < 8; c++)
             if (nz >> c & 1) { const float* r = in[c] + 4; FTRV4(r[0], r[1], r[2], r[3], acc[c] + h * 4, 1); }
@@ -102,20 +105,21 @@ static void pass_ftrv(const float in[8][8], float acc[8][8], unsigned nz)
 static void idct_ftrv(int16_t* b)
 {
     float in[8][8] __attribute__((aligned(8))), acc[8][8] __attribute__((aligned(8)));
-    unsigned nz = 0;
+    unsigned nz = 0; int hi = 0;
     for (int c = 0; c < 8; c++) {
         const int16_t* r = b + c * 8;
-        if (!(r[0] | r[1] | r[2] | r[3] | r[4] | r[5] | r[6] | r[7])) continue;
-        nz |= 1u << c;
+        const int h4 = r[4] | r[5] | r[6] | r[7];
+        if (!(r[0] | r[1] | r[2] | r[3] | h4)) continue;
+        nz |= 1u << c; hi |= h4;
         for (int j = 0; j < 8; j++) in[c][j] = (float)r[j];
     }
-    pass_ftrv(in, acc, nz);
+    pass_ftrv(in, acc, nz, hi != 0);
     /* the first pass rounds to integers, as the hardware does; its output is
        transposed (t[x*8 + c]), and every row of it is in use */
     for (int c = 0; c < 8; c++)
         if (nz >> c & 1) for (int x = 0; x < 8; x++) in[x][c] = (float)rnd(acc[c][x]);
         else for (int x = 0; x < 8; x++) in[x][c] = 0.0f;
-    pass_ftrv(in, acc, 0xFFu);
+    pass_ftrv(in, acc, 0xFFu, (nz & 0xF0u) != 0);
     for (int c = 0; c < 8; c++)
         for (int x = 0; x < 8; x++) b[c * 8 + x] = (int16_t)m9c(rnd(acc[c][x]));
 }
@@ -125,6 +129,8 @@ static void idct_int(int16_t* b);
 static void check_sym(void)
 {
     s_sym = 1;
+    s_dcflat = 1;
+    for (int x = 1; x < 8; x++) if (M.sc[x * 8] != M.sc[0]) s_dcflat = 0;
     for (int x = 0; x < 4; x++)
         for (int j = 0; j < 8; j++)
             if (M.sc[(7 - x) * 8 + j] != ((j & 1) ? -M.sc[x * 8 + j] : M.sc[x * 8 + j])) s_sym = 0;
@@ -187,6 +193,16 @@ static void idct_int(int16_t* b)
 
 static void idct(int16_t* b, int ac)
 {
+    if (!ac && s_dcflat) {
+        /* a block with only its DC term, and a table whose first column is
+           one value (the cosine table is): every pixel is the same */
+        const int k = M.sc[0];
+        const int16_t t = (int16_t)((b[0] * k + 0x4000) >> 15);
+        const uint32_t v = (uint16_t)(int16_t)m9c((t * k + 0x4000) >> 15);
+        uint32_t* w = (uint32_t*)b; const uint32_t vv = v | v << 16;
+        for (int i = 0; i < 32; i += 4) { w[i] = vv; w[i + 1] = vv; w[i + 2] = vv; w[i + 3] = vv; }
+        return;
+    }
     if (!ac) {
         int16_t t0[8];
         for (int x = 0; x < 8; x++) t0[x] = (int16_t)((b[0] * M.sc[x * 8] + 0x4000) >> 15);
@@ -212,17 +228,20 @@ static int block(int16_t* b, const uint8_t* q)
     int v = qq ? (((ci * qq) << 4) + (ci ? (ci < 0 ? 8 : -8) : 0)) : ((ci * 2) << 4);
     b[0] = (int16_t)clampi(v, -0x4000, 0x3FFF);
     int ac = 0;
-    while (M.pos < M.end && k < 63u) {
-        w = M.din[M.pos++];
+    const uint16_t* din = M.din; uint32_t pos = M.pos; const uint32_t end = M.end;
+    while (pos < end && k < 63u) {
+        w = din[pos++];
         if (w == 0xFE00u) break;
         k += ((w >> 10) & 0x3Fu) + 1u;
         if (k >= 64u) break;
         ci = (int16_t)(w << 6) >> 6;
         qq = (int)qs * q[k];
         v = qq ? ((((ci * qq) >> 3) << 4) + (ci ? (ci < 0 ? 8 : -8) : 0)) : ((ci * 2) << 4);
-        b[s_zz[k]] = (int16_t)clampi(v, -0x4000, 0x3FFF);
-        ac |= b[s_zz[k]];
+        v = clampi(v, -0x4000, 0x3FFF);
+        b[s_zz[k]] = (int16_t)v;
+        ac |= v;
     }
+    M.pos = pos;
     idct(b, ac);
     return 1;
 }
@@ -235,7 +254,7 @@ static int next_mb(void)
     M.olen = M.opos = 0;
     if (!M.live) return 0;
     if (M.depth < 2) {
-        int16_t y[64];
+        int16_t y[64] __attribute__((aligned(4)));
         if (!block(y, M.yq)) { M.live = 0; return 0; }
         for (int i = 0; i < 64; i++) {
             int v = clampi(y[i], -128, 127);
@@ -244,7 +263,7 @@ static int next_mb(void)
         M.olen = 64;
         return 1;
     }
-    int16_t cr[64], cb[64], y[4][64];
+    int16_t cr[64] __attribute__((aligned(4))), cb[64] __attribute__((aligned(4))), y[4][64] __attribute__((aligned(4)));
     if (!block(cr, M.uvq) || !block(cb, M.uvq) || !block(y[0], M.yq) || !block(y[1], M.yq) ||
         !block(y[2], M.yq) || !block(y[3], M.yq)) { M.live = 0; return 0; }
     uint8_t* o = M.ob;
@@ -256,6 +275,50 @@ static int next_mb(void)
     if (!tinit || tsgn != M.sgn) {
         for (int i = 0; i < 512; i++) { int c = m9c(i) ^ 0x80; t24[i] = (uint8_t)(c ^ rx); t15[i] = (uint8_t)c555(c & 0xFF); }
         tinit = 1; tsgn = M.sgn;
+    }
+    if (M.depth == 3) {
+        /* 15-bit output: two pixels of a 2x2 chroma cell per row, written as
+           halfwords; the same arithmetic as the general loop below */
+        uint16_t* o16 = (uint16_t*)M.ob;
+        for (int cy = 0; cy < 8; cy++)
+            for (int cx = 0; cx < 8; cx++) {
+                const int ch = cy * 8 + cx, r_ = cr[ch], b_ = cb[ch];
+                const int rr = ((359 * r_) + 0x80) >> 8;
+                const int gg = (((-88 * b_) & ~0x1F) + ((-183 * r_) & ~0x07) + 0x80) >> 8;
+                const int bb = ((454 * b_) + 0x80) >> 8;
+                const int16_t* yb = y[(cy >= 4 ? 2 : 0) + (cx >= 4 ? 1 : 0)] + ((cy & 3) * 2) * 8 + (cx & 3) * 2;
+                uint16_t* q = o16 + (cy * 2) * 16 + cx * 2;
+                for (int dy = 0; dy < 2; dy++, yb += 8, q += 16) {
+                    const int y0 = yb[0], y1 = yb[1];
+                    q[0] = (uint16_t)((t15[(y0 + rr) & 0x1FF] | (t15[(y0 + gg) & 0x1FF] << 5) | (t15[(y0 + bb) & 0x1FF] << 10)) ^ pxor);
+                    q[1] = (uint16_t)((t15[(y1 + rr) & 0x1FF] | (t15[(y1 + gg) & 0x1FF] << 5) | (t15[(y1 + bb) & 0x1FF] << 10)) ^ pxor);
+                }
+            }
+        M.olen = 512;
+        g_dc_mdec_mbs++;
+        return 1;
+    }
+    {
+        /* 24-bit output, the same way */
+        for (int cy = 0; cy < 8; cy++)
+            for (int cx = 0; cx < 8; cx++) {
+                const int ch = cy * 8 + cx, r_ = cr[ch], b_ = cb[ch];
+                const int rr = ((359 * r_) + 0x80) >> 8;
+                const int gg = (((-88 * b_) & ~0x1F) + ((-183 * r_) & ~0x07) + 0x80) >> 8;
+                const int bb = ((454 * b_) + 0x80) >> 8;
+                const int16_t* yb = y[(cy >= 4 ? 2 : 0) + (cx >= 4 ? 1 : 0)] + ((cy & 3) * 2) * 8 + (cx & 3) * 2;
+                /* two pixels are six bytes at an even offset: three halfwords */
+                uint16_t* q = (uint16_t*)(M.ob + ((cy * 2) * 16 + cx * 2) * 3);
+                for (int dy = 0; dy < 2; dy++, yb += 8, q += 24) {
+                    const int y0 = yb[0], y1 = yb[1];
+                    q[0] = (uint16_t)(t24[(y0 + rr) & 0x1FF] | t24[(y0 + gg) & 0x1FF] << 8);
+                    q[1] = (uint16_t)(t24[(y0 + bb) & 0x1FF] | t24[(y1 + rr) & 0x1FF] << 8);
+                    q[2] = (uint16_t)(t24[(y1 + gg) & 0x1FF] | t24[(y1 + bb) & 0x1FF] << 8);
+                }
+            }
+        M.olen = 768;
+        g_dc_mdec_mbs++;
+        return 1;
     }
     for (int cy = 0; cy < 8; cy++)
         for (int cx = 0; cx < 8; cx++) {

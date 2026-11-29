@@ -492,7 +492,10 @@ void dc_io_poll(void)
     /* Early (burst) delivery only once the game has read the last sector:
      * its handler acknowledges the interrupt before it asks for the data. */
     if (now < s_cd_next_us && !(s_cd_burst && !s_cd_sector_ready && s_cd_next_us - now < 16u * per)) return;
-    if (now > s_cd_next_us + 4u * per) s_cd_next_us = now;     /* after a stall: no catching up */
+    /* a movie that fell behind (a sector held for the MDEC or the ring)
+       catches up, a drive whose buffer filled meanwhile would; after a
+       long stall (loading) it starts over */
+    if (now > s_cd_next_us + 40u * per) s_cd_next_us = now;
     s_cd_next_us += per;
     cd_next_sector();
 }

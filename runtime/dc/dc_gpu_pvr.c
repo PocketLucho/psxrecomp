@@ -765,9 +765,38 @@ static void scene_sync(void)
 }
 
 static int overlaps(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh);
+/* The picture on screen, read back from the PowerVR's front buffer into
+   VRAM where the game shows it: a copy out of the shown frame (the battle
+   intro's shattering screen copies it, then draws it as triangles) then
+   finds what the player saw instead of what VRAM held before. */
+static void front_readback(int x, int y, int w, int h)
+{
+    DcGpuDisplay d; dc_gpu_display(&d);
+    if (!d.enabled || d.depth24 || d.w <= 0 || d.h <= 0) return;
+    if (s_scene && s_ox == d.x && s_oy == d.y) return;     /* still being drawn */
+    int x0 = x > d.x ? x : d.x, y0 = y > d.y ? y : d.y;
+    int x1 = x + w < d.x + d.w ? x + w : d.x + d.w, y1 = y + h < d.y + d.h ? y + h : d.y + d.h;
+    if (x0 >= x1 || y0 >= y1 || vram_true(x0, y0, x1 - x0, y1 - y0)) return;
+    const uint32_t sof = PVR_GET(PVR_FB_ADDR) & 0x7FFFFFu;
+    const volatile uint16_t* fb = (const volatile uint16_t*)(0xA5000000u + sof);
+    const float sx = 640.0f / (float)d.w, sy = 480.0f / (float)d.h;
+    for (int vy = y0; vy < y1; vy++) {
+        int fy = (int)((float)(vy - d.y) * sy); if (fy > 479) fy = 479;
+        const volatile uint16_t* row = fb + fy * 640;
+        uint16_t* out = &g_dc_vram[((vy & 511) << 10)];
+        for (int vx = x0; vx < x1; vx++) {
+            const uint16_t c = row[(int)((float)(vx - d.x) * sx)];
+            out[vx & 1023] = (uint16_t)(((c >> 10) & 31) | (c & (31 << 5)) | ((c & 31) << 10));
+        }
+    }
+    mark_blocks(x0, y0, x1 - x0, y1 - y0, 0);
+    dc_host_log("[pvr] shown frame read back into VRAM\n");
+}
+
 void dc_gpu_hw_sync(int x, int y, int w, int h)
 {
     TRACE("[tr %u] sync %d,%d %dx%d\n", s_frame, x, y, w, h);
+    if (g_dc_pvr_on && !s_soft_frames) front_readback(x, y, w, h);
 #ifndef DC_PVR_READBACK
     /* off by default: in Flycast the frames read back come out scrambled
        and the battle intro drops to ~4 fps; to be tried on hardware */
@@ -908,6 +937,11 @@ static void show_depth24(const DcGpuDisplay* d)
         for (int bx = bx0;; bx = (bx + 1) & 15) { gen = gen * 33u + g_dc_vram_gen[by][bx]; if (bx == bx1) break; }
     }
     if (gen == s_gen24) return;
+    /* a movie writes its frame a slice at a time: converted once it has
+       stopped changing for a vblank, not again at every vblank meanwhile */
+    static uint32_t last; static unsigned waited;
+    if (gen != last && waited < 3) { last = gen; waited++; return; }
+    last = gen; waited = 0;
     if (!s_tex24) s_tex24 = pvr_mem_malloc(512 * 256 * 2);
     if (!s_tex24) return;
     s_gen24 = gen;
@@ -916,10 +950,27 @@ static void show_depth24(const DcGpuDisplay* d)
     for (int y = 0; y < h; y++) {
         const uint8_t* row = (const uint8_t*)&g_dc_vram[((d->y + y) & 511) << 10];
         int o = (d->x & 1023) * 2;
-        for (int x = 0; x < w; x++, o += 3) {
-            if (o + 2 >= 2048) { line[x] = 0; continue; }
-            line[x] = (uint16_t)(((row[o] & 0xF8) << 8) | ((row[o + 1] & 0xFC) << 3) | (row[o + 2] >> 3));
+        /* pixels whose three bytes lie inside the VRAM line */
+        int wv = o > 2045 ? 0 : (2045 - o) / 3 + 1; if (wv > w) wv = w; if (wv < 0) wv = 0;
+        int x = 0;
+        if (!(o & 3)) {
+            /* four pixels from three aligned words */
+            const uint32_t* q = (const uint32_t*)(row + o);
+            uint32_t* l32 = (uint32_t*)line;
+            for (; x + 4 <= wv; x += 4, q += 3) {
+                uint32_t a = q[0], b = q[1], c = q[2];
+                uint32_t p0 = ((a & 0xF8) << 8) | ((a >> 5) & 0x7E0) | ((a >> 19) & 0x1F);
+                uint32_t p1 = ((a >> 16) & 0xF800) | ((b << 3) & 0x7E0) | ((b >> 11) & 0x1F);
+                uint32_t p2 = ((b >> 8) & 0xF800) | ((b >> 21) & 0x7E0) | ((c >> 3) & 0x1F);
+                uint32_t p3 = (c & 0xF800) | ((c >> 13) & 0x7E0) | (c >> 27);
+                l32[x >> 1] = p0 | (p1 << 16);
+                l32[(x >> 1) + 1] = p2 | (p3 << 16);
+            }
+            o += x * 3;
         }
+        for (; x < wv; x++, o += 3)
+            line[x] = (uint16_t)(((row[o] & 0xF8) << 8) | ((row[o + 1] & 0xFC) << 3) | (row[o + 2] >> 3));
+        for (; x < w; x++) line[x] = 0;
         sq_cpy((uint8_t*)s_tex24 + y * 1024, line, (size_t)bytes);
     }
     scene_open_ex(d->x, d->y, 1);
