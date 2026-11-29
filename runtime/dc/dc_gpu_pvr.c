@@ -990,7 +990,7 @@ static void send_header(const DcPrim* p, pvr_ptr_t tex)
 }
 static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw, int th)
 {
-    uint32_t key = (uint32_t)(uintptr_t)tex ^ (uint32_t)(p->tex << 1 | p->semi << 2 | p->semi_mode << 3 | p->gouraud << 5 | s_filter << 14) ^
+    uint32_t key = (uint32_t)(uintptr_t)tex ^ (uint32_t)(p->tex << 1 | p->semi << 2 | (p->semi_mode & 3) << 3 | (p->semi_mode & 4) << 13 | p->gouraud << 5 | s_filter << 14) ^
                    (uint32_t)(__builtin_ctz(tw) << 6 | __builtin_ctz(th) << 10) ^ (fmt >> 16) * 0x9E37u;
     if (key == s_hdr_key) return;
     s_hdr_key = key;
@@ -1010,6 +1010,8 @@ static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw,
         switch (p->semi_mode) {
         case 1: case 3: c.blend.src = PVR_BLEND_SRCALPHA; c.blend.dst = PVR_BLEND_ONE; break;
         case 2: c.blend.src = PVR_BLEND_ZERO; c.blend.dst = PVR_BLEND_INVDESTCOLOR; break;  /* dst*(1-src) */
+        case 4: c.blend.src = PVR_BLEND_INVDESTCOLOR; c.blend.dst = PVR_BLEND_ZERO; break;  /* white: 1-dst */
+        case 5: c.blend.src = PVR_BLEND_SRCALPHA; c.blend.dst = PVR_BLEND_ONE; break;       /* add */
         default: break;
         }
     }
@@ -1141,7 +1143,22 @@ static void emit_clipped(const pvr_vertex_t* v, int n, const Xf* xf)
 
 /* Send a primitive: its header and vertices. rtt: it samples s_rtt, with
    (atx, aty) as its texture page's place in the frame. */
+static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf);
+/* Subtractive blending (mode 2, B - F: the dark dialog windows) has no
+   PowerVR blend mode: invert what is behind the primitive, add F, invert
+   back: 1 - ((1 - B) + F) = B - F, clamped at 0 like the PlayStation. */
 static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
+{
+    if (!p->semi || p->semi_mode != 2) { emit_prim1(p, rtt, atx, aty, xf); return; }
+    DcPrim q = *p;
+    q.tex = 0; q.semi_mode = 4; q.gouraud = 0;
+    for (int k = 0; k < q.n; k++) q.v[k].r = q.v[k].g = q.v[k].b = 255;
+    DcPrim a = *p; a.semi_mode = 5;
+    emit_prim1(&q, 0, atx, aty, xf);
+    emit_prim1(&a, rtt, atx, aty, xf);
+    emit_prim1(&q, 0, atx, aty, xf);
+}
+static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 {
     s_filter = 0;
 #ifndef DC_PVR_NO_FILTER
