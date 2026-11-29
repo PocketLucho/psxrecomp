@@ -211,8 +211,8 @@ static void rtp_m(CPUState* cpu, Op* o, const int16_t m[3][3], const int64_t t12
     uint32_t fl = 0;
     const int32_t tx = (int32_t)(t12[0] >> 12), ty = (int32_t)(t12[1] >> 12), tz = (int32_t)(t12[2] >> 12);
     if (__builtin_expect((uint32_t)(v0 + 0x4000) < 0x8000 && (uint32_t)(v1 + 0x4000) < 0x8000 &&
-                         (uint32_t)(v2 + 0x4000) < 0x8000 && (uint32_t)(tx + 0x40000000) < 0x80000000u &&
-                         (uint32_t)(ty + 0x40000000) < 0x80000000u && (uint32_t)(tz + 0x40000000) < 0x80000000u, 1)) {
+                         (uint32_t)(v2 + 0x4000) < 0x8000 && ((uint32_t)tx + 0x40000000u) < 0x80000000u &&
+                         ((uint32_t)ty + 0x40000000u) < 0x80000000u && ((uint32_t)tz + 0x40000000u) < 0x80000000u, 1)) {
         /* |V| < 2^14: each matrix row product fits in 32 bits. The MAC is
            T*0x1000 + P; since T*0x1000 has no low bits, (MAC >> 12) is
            T + (P >> 12) and the low 32 bits of the MAC are (T << 12) + P, so
@@ -355,8 +355,8 @@ static void nc(CPUState* cpu, Op* o, int n, int mode)
 static int rtp_fast(CPUState* cpu, Op* o, int count)
 {
     const int32_t tx = (int32_t)C(5), ty = (int32_t)C(6), tz = (int32_t)C(7);
-    if ((uint32_t)(tx + 0x40000000) >= 0x80000000u || (uint32_t)(ty + 0x40000000) >= 0x80000000u ||
-        (uint32_t)(tz + 0x40000000) >= 0x80000000u) return 0;
+    if (((uint32_t)tx + 0x40000000u) >= 0x80000000u || ((uint32_t)ty + 0x40000000u) >= 0x80000000u ||
+        ((uint32_t)tz + 0x40000000u) >= 0x80000000u) return 0;
     for (int k = 0; k < count; k++) {
         const uint32_t xy = D(2 * k), z = D(2 * k + 1);
         if ((uint32_t)((int32_t)(int16_t)xy + 0x4000) >= 0x8000u || (uint32_t)(((int32_t)xy >> 16) + 0x4000) >= 0x8000u ||
@@ -428,8 +428,8 @@ static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int
 {
     {
         const int32_t tx = (int32_t)C(5), ty = (int32_t)C(6), tz = (int32_t)C(7);
-        if ((uint32_t)(tx + 0x40000000) >= 0x80000000u || (uint32_t)(ty + 0x40000000) >= 0x80000000u ||
-            (uint32_t)(tz + 0x40000000) >= 0x80000000u) return 0;
+        if (((uint32_t)tx + 0x40000000u) >= 0x80000000u || ((uint32_t)ty + 0x40000000u) >= 0x80000000u ||
+            ((uint32_t)tz + 0x40000000u) >= 0x80000000u) return 0;
         for (int k = 0; k < count; k++) {
             const uint32_t xy = D(2 * k), z = D(2 * k + 1);
             if ((uint32_t)((int32_t)(int16_t)xy + 0x4000) >= 0x8000u || (uint32_t)(((int32_t)xy >> 16) + 0x4000) >= 0x8000u ||
@@ -451,6 +451,7 @@ static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int
     const uint32_t g = s_div_gen[t] << 18;
     uint32_t fl = 0, e = 0;
     int32_t a0 = 0, a1 = 0, z12 = 0;
+    const int ofs_small = ((uint32_t)C(24) + 0x40000000u) < 0x80000000u && ((uint32_t)C(25) + 0x40000000u) < 0x80000000u;
     if (count == 3) D(16) = D(19);
     else { D(16) = D(17); D(17) = D(18); D(18) = D(19); D(12) = D(13); D(13) = D(14); }
     for (int k = 0; k < count; k++) {
@@ -473,8 +474,15 @@ static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int
         if (__builtin_expect((uint32_t)(a0 + 0x8000) >= 0x10000u, 0)) { fl |= F_IR1; ir1 = a0 < 0 ? -0x8000 : 0x7FFF; }
         if (__builtin_expect((uint32_t)(a1 + 0x8000) >= 0x10000u, 0)) { fl |= F_IR2; ir2 = a1 < 0 ? -0x8000 : 0x7FFF; }
         const int32_t q = (int32_t)(e & 0x1FFFFu);
-        int32_t sx = (int32_t)(((int64_t)q * ir1 + (int32_t)C(24)) >> 16);
-        int32_t sy = (int32_t)(((int64_t)q * ir2 + (int32_t)C(25)) >> 16);
+        int32_t sx, sy;
+        if (__builtin_expect(q < 0x8000 && ofs_small, 1)) {
+            /* |q * IR| < 2^30 and |OF| < 2^30: the sum fits in 32 bits */
+            sx = (q * ir1 + (int32_t)C(24)) >> 16;
+            sy = (q * ir2 + (int32_t)C(25)) >> 16;
+        } else {
+            sx = (int32_t)(((int64_t)q * ir1 + (int32_t)C(24)) >> 16);
+            sy = (int32_t)(((int64_t)q * ir2 + (int32_t)C(25)) >> 16);
+        }
         if (__builtin_expect((uint32_t)(sx + 0x400) >= 0x800u, 0)) { fl |= F_SX2; sx = sx < 0 ? -0x400 : 0x3FF; }
         if (__builtin_expect((uint32_t)(sy + 0x400) >= 0x800u, 0)) { fl |= F_SY2; sy = sy < 0 ? -0x400 : 0x3FF; }
         D(count == 3 ? 12 + k : 14) = ((uint32_t)(uint16_t)sx) | ((uint32_t)sy << 16);
@@ -497,6 +505,34 @@ static inline __attribute__((always_inline)) int rtp_sf(CPUState* cpu, const int
 }
 void dc_gte_rtpt(CPUState* cpu) { if (!rtp_sf(cpu, 3)) gte_execute_at(cpu, 0x0280030u, 0); }
 void dc_gte_rtps(CPUState* cpu) { if (!rtp_sf(cpu, 1)) gte_execute_at(cpu, 0x0180001u, 0); }
+/* MVMVA with sf=1, a real matrix (mx 0-2) and translation TR, BK or none:
+   |V| < 2^14 and |T| < 2^30 keep it in 32 bits as in rtp_sf. */
+void dc_gte_mvmva(CPUState* cpu, uint32_t cmd)
+{
+    const int mx = (cmd >> 17) & 3, vx = (cmd >> 15) & 3, cv = (cmd >> 13) & 3;
+    if (mx == 3 || cv == 2 || !(cmd & (1u << 19))) { gte_execute_at(cpu, cmd, 0); return; }
+    int32_t v0, v1, v2;
+    if (vx < 3) { const uint32_t xy = D(2 * vx); v0 = (int16_t)xy; v1 = (int32_t)xy >> 16; v2 = (int16_t)D(2 * vx + 1); }
+    else { v0 = (int16_t)D(9); v1 = (int16_t)D(10); v2 = (int16_t)D(11); }
+    int32_t t0 = 0, t1 = 0, t2 = 0;
+    if (cv != 3) { const int b = cv ? 13 : 5; t0 = (int32_t)C(b); t1 = (int32_t)C(b + 1); t2 = (int32_t)C(b + 2); }
+    if ((uint32_t)(v0 + 0x4000) >= 0x8000u || (uint32_t)(v1 + 0x4000) >= 0x8000u || (uint32_t)(v2 + 0x4000) >= 0x8000u ||
+        ((uint32_t)t0 + 0x40000000u) >= 0x80000000u || ((uint32_t)t1 + 0x40000000u) >= 0x80000000u ||
+        ((uint32_t)t2 + 0x40000000u) >= 0x80000000u) { gte_execute_at(cpu, cmd, 0); return; }
+    const uint32_t* m = &C(8 * mx);
+    const uint32_t c0 = m[0], c1 = m[1], c2 = m[2], c3 = m[3], c4 = m[4];
+    const int32_t a0 = t0 + (((int16_t)c0 * v0 + ((int32_t)c0 >> 16) * v1 + (int16_t)c1 * v2) >> 12);
+    const int32_t a1 = t1 + ((((int32_t)c1 >> 16) * v0 + (int16_t)c2 * v1 + ((int32_t)c2 >> 16) * v2) >> 12);
+    const int32_t a2 = t2 + (((int16_t)c3 * v0 + ((int32_t)c3 >> 16) * v1 + (int16_t)c4 * v2) >> 12);
+    D(25) = (uint32_t)a0; D(26) = (uint32_t)a1; D(27) = (uint32_t)a2;
+    const int32_t lo = (cmd & (1u << 10)) ? 0 : -0x8000;
+    uint32_t fl = 0;
+    D(9) = (uint32_t)(a0 < lo ? (fl |= F_IR1, lo) : a0 > 0x7FFF ? (fl |= F_IR1, 0x7FFF) : a0);
+    D(10) = (uint32_t)(a1 < lo ? (fl |= F_IR2, lo) : a1 > 0x7FFF ? (fl |= F_IR2, 0x7FFF) : a1);
+    D(11) = (uint32_t)(a2 < lo ? (fl |= F_IR3, lo) : a2 > 0x7FFF ? (fl |= F_IR3, 0x7FFF) : a2);
+    if (fl & 0x7F87E000u) fl |= 0x80000000u;
+    C(31) = fl;
+}
 void dc_gte_nclip(CPUState* cpu)
 {
     const int32_t x0 = (int16_t)D(12), y0 = (int32_t)D(12) >> 16, x1 = (int16_t)D(13), y1 = (int32_t)D(13) >> 16;

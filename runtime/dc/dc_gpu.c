@@ -501,6 +501,12 @@ static void execute(const uint32_t* w, int n)
         const int hw = dc_gpu_hw_copy(sx, sy, dx, dy, ww, hh);   /* done by the PowerVR */
         if (!hw) dc_gpu_hw_sync(sx, sy, ww, hh);     /* the source may be drawn by the PowerVR */
         vram_touch(dx, dy, ww, hh);
+        if (!G.check_mask && !G.set_mask && sx + ww <= 1024 && dx + ww <= 1024 && sy + hh <= 512 && dy + hh <= 512 &&
+            !(dy == sy && dx > sx && dx < sx + ww)) {
+            /* top to bottom, a row at a time: the same as pixel by pixel, since
+               no row is copied onto itself further right */
+            for (int y = 0; y < hh; y++) memmove(px(dx, dy + y), px(sx, sy + y), (size_t)ww * 2);
+        } else
         for (int y = 0; y < hh; y++)
             for (int x = 0; x < ww; x++) {
                 uint16_t c = *px(sx + x, sy + y);
@@ -530,7 +536,17 @@ static void execute(const uint32_t* w, int n)
             uint16_t c = rgb15(w[0]);
             int x = w[1] & 0x3F0, y = (w[1] >> 16) & 0x1FF;
             int ww = ((w[2] & 0x3FF) + 0xF) & ~0xF, hh = (w[2] >> 16) & 0x1FF;
-            for (int yy = 0; yy < hh; yy++) for (int xx = 0; xx < ww; xx++) *px(x + xx, y + yy) = c;
+            if (x + ww <= 1024) {               /* x is a multiple of 16: whole aligned words */
+                const uint32_t cc = (uint32_t)c | ((uint32_t)c << 16);
+                for (int yy = 0; yy < hh; yy++) {
+                    uint32_t* d = (uint32_t*)px(x, y + yy);
+                    for (int k = 0; k < ww / 2; k += 8) {
+                        d[k] = cc; d[k + 1] = cc; d[k + 2] = cc; d[k + 3] = cc;
+                        d[k + 4] = cc; d[k + 5] = cc; d[k + 6] = cc; d[k + 7] = cc;
+                    }
+                }
+            } else
+                for (int yy = 0; yy < hh; yy++) for (int xx = 0; xx < ww; xx++) *px(x + xx, y + yy) = c;
             vram_touch(x, y, ww, hh);
             dc_gpu_hw_fill(x, y, ww, hh, c);
         } else if (op >= 0xE1 && op <= 0xE6) env(w[0]);

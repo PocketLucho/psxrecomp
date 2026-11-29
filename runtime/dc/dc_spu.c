@@ -86,6 +86,9 @@ static void vc_delta(uint8_t zs, uint8_t speed, int log_mode, int dec_mode, int 
 
 static void adsr_calc(int i, Voice* v)
 {
+#ifdef DC_LOG
+    { extern unsigned g_dc_adsr_stat[16]; g_dc_adsr_stat[9]++; }
+#endif
     uint32_t raw = (uint32_t)vreg(i, 4) | ((uint32_t)vreg(i, 5) << 16);
     int dr = (int)((raw >> 4) & 15), ar = (int)((raw >> 8) & 0x7F);
     int aexp = (int)((raw >> 15) & 1), rr = (int)((raw >> 16) & 31), rexp = (int)((raw >> 21) & 1);
@@ -103,12 +106,20 @@ static void adsr_calc(int i, Voice* v)
 
 /* The step only depends on phase, registers and the level, and the level only
  * moves when the divider overflows, so it is recomputed then and not per sample. */
+#ifdef DC_LOG
+unsigned g_dc_adsr_stat[16];   /* steps by phase*2+log, calls, adsr_calc */
+#endif
 static inline void adsr_run(int i, Voice* v)
 {
     if (!v->cok) adsr_calc(i, v);
     v->adiv += (uint32_t)v->cdiv;
     if (!(v->adiv & 0x8000u)) return;
     uint16_t prev = v->env;
+#ifdef DC_LOG
+    { uint32_t raw = (uint32_t)vreg(i, 4) | ((uint32_t)vreg(i, 5) << 16);
+      int lg = v->adsr == ATK ? (int)((raw >> 15) & 1) : v->adsr == SUS ? (int)(raw >> 31) : v->adsr == REL ? (int)((raw >> 21) & 1) : 1;
+      g_dc_adsr_stat[v->adsr * 2 + lg]++; if (v->cdiv == 0x8000) g_dc_adsr_stat[10]++; }
+#endif
     v->adiv = 0;
     v->cok = 0;
     v->env = (uint16_t)((int)v->env + v->cinc);
@@ -322,15 +333,82 @@ static int smp_get(uint32_t start, uint32_t rep_reg)
 /* Advance an envelope by n hardware samples without stepping each one. */
 static void adsr_advance(int i, Voice* v, uint32_t n)
 {
+#ifdef DC_LOG
+    g_dc_adsr_stat[8]++;
+#endif
     while (n) {
         if (!v->cok) adsr_calc(i, v);
         if (v->cdiv <= 0) return;
+        if (v->cdiv == 0x8000 && v->adsr != ATK) {
+            /* a step every sample: for exponential decrease (the usual decay
+               and release) the step is env * k >> 15, stepped here in a
+               tight loop instead of recomputing the envelope each sample */
+            const uint32_t raw = (uint32_t)vreg(i, 4) | ((uint32_t)vreg(i, 5) << 16);
+            int speed, logm;
+            if (v->adsr == DEC) { speed = (int)((raw >> 4) & 15) << 2; logm = 1; }
+            else if (v->adsr == SUS) { speed = (int)((raw >> 22) & 0x7F); logm = (raw >> 31) & 1; if (!((raw >> 30) & 1)) logm = 0; }
+            else { speed = (int)((raw >> 16) & 31) << 2; logm = (raw >> 21) & 1; }
+            if (logm) {
+                int32_t k = ~(7 - (speed & 3));
+                if (speed < 0x2C) k = (int32_t)((uint32_t)k << ((0x2F - speed) >> 2));
+                const uint16_t sl = (uint16_t)(((raw & 15) + 1) << 11);
+                const uint8_t ph = v->adsr;
+                uint16_t e = v->env;
+                while (n) {
+                    uint16_t ne = (uint16_t)((int)e + (((int16_t)e * k) >> 15));
+                    if (ne & 0x8000u) ne = 0;
+                    n--;
+                    const int held = ne == e;
+                    e = ne;
+                    if (ph == DEC && e < sl) { v->adsr = SUS; break; }
+                    if (held || e == 0) break;          /* held: the general path skips ahead */
+                }
+                v->env = e; v->adiv = 0; v->cok = 0;
+                if (v->adsr == REL && v->env == 0) return;
+                continue;
+            }
+        }
         uint32_t need = (0x8000u - (v->adiv & 0x7FFFu) + (uint32_t)v->cdiv - 1u) / (uint32_t)v->cdiv;
         if (need > n) { v->adiv += n * (uint32_t)v->cdiv; return; }
         n -= need;
         v->adiv = 0x8000u - (uint32_t)v->cdiv;   /* one step short: adsr_run takes the last one */
+        const uint16_t pe = v->env; const uint8_t pa = v->adsr;
         adsr_run(i, v);
         if (v->adsr == REL && v->env == 0) return;
+        if (v->adsr == pa && v->adsr != DEC && n) {
+            /* linear phases (attack, sustain, release without the exponential
+               flag) step by a constant every `period` samples: take all the
+               steps that stay inside 0..0x7FFF at once */
+            const uint32_t raw = (uint32_t)vreg(i, 4) | ((uint32_t)vreg(i, 5) << 16);
+            const int logm = v->adsr == ATK ? (int)((raw >> 15) & 1) : v->adsr == SUS ? (int)(raw >> 31) : (int)((raw >> 21) & 1);
+            if (!logm) {
+                adsr_calc(i, v);
+                if (v->adsr != pa || v->cdiv <= 0) continue;
+                const uint32_t period = (0x8000u + (uint32_t)v->cdiv - 1u) / (uint32_t)v->cdiv;
+                const int32_t inc = v->cinc;
+                uint32_t m = n / period, safe = m;
+                if (inc > 0) safe = (uint32_t)(0x7FFF - (int32_t)v->env) / (uint32_t)inc;
+                else if (inc < 0) safe = (uint32_t)v->env / (uint32_t)(-inc);
+                if (safe < m) m = safe;
+                if (m) {
+                    v->env = (uint16_t)((int32_t)v->env + (int32_t)m * inc);
+                    n -= m * period;
+                    v->cok = 0;
+                    continue;
+                }
+            }
+        }
+        if (v->env == pe && v->adsr == pa) {
+            /* a step that changes nothing (a level held at its limit) is
+               repeated identically: skip to the end, keeping the divider
+               where stepping one by one would leave it */
+            adsr_calc(i, v);
+            if (v->adsr != pa) continue;
+            if (v->cdiv <= 0) return;
+            const uint32_t period = (0x8000u + (uint32_t)v->cdiv - 1u) / (uint32_t)v->cdiv;
+            v->adiv += (n % period) * (uint32_t)v->cdiv;
+            return;
+        }
     }
 }
 

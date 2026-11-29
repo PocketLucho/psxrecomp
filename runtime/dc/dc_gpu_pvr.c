@@ -76,6 +76,7 @@ static int s_filter;
 static unsigned s_prims, s_vblanks_open;
 static int s_bg;
 unsigned g_dc_pvr_stat[4];
+unsigned g_dc_tex_stat[8];   /* DC_LOG: cells filled, clut resets, band resets, new entries, texture_for calls, stamp_of calls */
 /* Frames left to draw in software: set when the game textures from a frame
    buffer (feedback effects), which the PowerVR's frames never reach. */
 unsigned g_dc_pvr_frame;
@@ -138,6 +139,9 @@ static inline uint16_t to1555(uint16_t c)
 
 static uint32_t stamp_of(int x, int w, int y, int h)
 {
+#ifdef DC_LOG
+    g_dc_tex_stat[5]++;
+#endif
     uint32_t s = 0;
     int bx0 = (x & 1023) >> 6, bx1 = ((x + w - 1) & 1023) >> 6;
     int by0 = (y & 511) >> 4, by1 = ((y + h - 1) & 511) >> 4;
@@ -225,6 +229,9 @@ static void fill_cells(TexEnt* e, const DcPrim* p, int b, uint32_t cols)
         while (c1 + 1 < 16 && (cols >> (c1 + 1) & 1)) c1++;
         int x0 = c * 16, x1 = (c1 + 1) * 16;
         convert(p, b * 16, b * 16 + 16, x0, x1);
+#ifdef DC_LOG
+        g_dc_tex_stat[0] += (unsigned)(c1 - c + 1);
+#endif
         for (int y = b * 16; y < b * 16 + 16; y++) {
             uint32_t* d = (uint32_t*)e->tex + (y * 256 + x0) / 2;
             const uint32_t* sr = (const uint32_t*)s_conv + (y * 256 + x0) / 2;
@@ -243,6 +250,9 @@ static unsigned s_pstat[7];         /* paletted pages converted, banks loaded, f
 #endif
 static pvr_ptr_t texture_for(const DcPrim* p)
 {
+#ifdef DC_LOG
+    g_dc_tex_stat[4]++;
+#endif
     const int depth = p->depth > 3 ? 2 : p->depth;
     uint32_t key = (uint32_t)depth << 30 | (p->tp_x >> 6) << 26 | (p->tp_y >> 8) << 25;
     if (depth < 2) key |= (p->clut_x >> 4) << 9 | (p->clut_y & 511);
@@ -276,12 +286,19 @@ static pvr_ptr_t texture_for(const DcPrim* p)
             if (depth < 2 && cs != e->cst) {
                 e->cst = cs;
                 uint32_t h = clut_hash(p);
-                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells); }
+                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells);
+#ifdef DC_LOG
+                    g_dc_tex_stat[1]++;
+#endif
+                }
             }
             for (int b = b0; b <= b1; b++) {
                 uint32_t bs = stamp_of((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16);
                 if (bs != e->bst[b]) {
                     e->bst[b] = bs; e->cells[b] = 0;
+#ifdef DC_LOG
+                    g_dc_tex_stat[2]++;
+#endif
 #ifdef DC_PVR_TEXSTAT
                     s_tstat[depth][1]++;
 #endif
@@ -326,6 +343,9 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     s_tstat[depth][victim >= 0 && s_tex[victim].key == key && s_tex[victim].win == win]++;
 #endif
     g_dc_pvr_stat[2]++;
+#ifdef DC_LOG
+    g_dc_tex_stat[3]++;
+#endif
     TexEnt* e = &s_tex[victim];
     /* plain CPU copy: the store queues are busy feeding the TA */
     if (banded) {

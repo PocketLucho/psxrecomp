@@ -79,6 +79,7 @@ int dc_irq_slow(CPUState* cpu, uint32_t pc);
 void dc_gte_rtpt(CPUState* cpu);
 void dc_gte_rtps(CPUState* cpu);
 void dc_gte_nclip(CPUState* cpu);
+void dc_gte_mvmva(CPUState* cpu, uint32_t cmd);
 #define psx_cyc_lwc2_read(cpu, a) DC_FAST(uint32_t, a, dc_lw_slow)
 #define DC_GTE_K(r) (__builtin_constant_p(r) ? (unsigned)(r) & 31u : 99u)
 #define gte_write_data(cpu, r, v) \
@@ -94,4 +95,10 @@ void dc_gte_nclip(CPUState* cpu);
 #define DC_GTE_IS(c, op) (__builtin_constant_p(c) && ((c) & 0x3Fu) == (op) && ((c) & 0x80400u) == 0x80000u)
 #define gte_execute_at(cpu, cmd, pc) \
     (DC_GTE_IS(cmd, 0x30u) ? dc_gte_rtpt(cpu) : DC_GTE_IS(cmd, 0x01u) ? dc_gte_rtps(cpu) : \
-     (__builtin_constant_p(cmd) && ((cmd) & 0x3Fu) == 6u) ? dc_gte_nclip(cpu) : (gte_execute_at)(cpu, cmd, pc))
+     (__builtin_constant_p(cmd) && ((cmd) & 0x3Fu) == 6u) ? dc_gte_nclip(cpu) : \
+     (__builtin_constant_p(cmd) && ((cmd) & 0x3Fu) == 0x12u) ? dc_gte_mvmva(cpu, cmd) : (gte_execute_at)(cpu, cmd, pc))
+
+/* The native renderer's hooks do nothing on the Dreamcast (dc_core.c):
+   skip the calls, which sit on every resume point. */
+#define psx_xg_render_auth(...) ((void)0)
+#define psx_xg_render_auth_resident_ft4_observe(...) 0
