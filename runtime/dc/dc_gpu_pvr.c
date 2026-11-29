@@ -1213,9 +1213,10 @@ static void emit_prim(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     DcPrim a = *p; a.semi_mode = 5;
     /* textured: only STP texels are subtracted, the others are drawn opaque */
     const int split = p->tex && !rtt;
-    /* untextured (the dialog windows): half as dark, as asked, lighter
-       than the PlayStation's B - F */
-    if (!p->tex) for (int k = 0; k < a.n; k++) { a.v[k].r >>= 1; a.v[k].g >>= 1; a.v[k].b >>= 1; }
+    /* untextured gouraud (the dialog windows): half as dark, as asked,
+       lighter than the PlayStation's B - F; flat ones (the title menu's
+       dimming) as they are */
+    if (!p->tex && p->gouraud) for (int k = 0; k < a.n; k++) { a.v[k].r >>= 1; a.v[k].g >>= 1; a.v[k].b >>= 1; }
     emit_prim1(&q, 0, atx, aty, xf);
     s_clmask = split;
     emit_prim1(&a, rtt, atx, aty, xf);
