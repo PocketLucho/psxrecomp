@@ -297,6 +297,7 @@ static void prim_tw(DcPrim* p)
     uint32_t mx = G.tw_mask_x & 31, my = G.tw_mask_y & 31;
     p->tw_w = mx ? 8 << __builtin_ctz(mx) : 256; p->tw_u0 = (int)((G.tw_off_x & mx) * 8);
     p->tw_h = my ? 8 << __builtin_ctz(my) : 256; p->tw_v0 = (int)((G.tw_off_y & my) * 8);
+    p->tw_mx = (int)mx; p->tw_my = (int)my; p->tw_ox = (int)(G.tw_off_x & 31); p->tw_oy = (int)(G.tw_off_y & 31);
 }
 
 static void polygon(const uint32_t* w)

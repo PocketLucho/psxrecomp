@@ -22,6 +22,7 @@ typedef struct {
     uint32_t tp_x, tp_y, clut_x, clut_y;
     int clip_x0, clip_y0, clip_x1, clip_y1;
     int tw_w, tw_h, tw_u0, tw_v0;  /* texture window: repeat this w x h texel area (256: none) */
+    int tw_mx, tw_my, tw_ox, tw_oy;    /* the GPU's window registers (8-texel units) */
     DcPrimVtx v[4];
 } DcPrim;
 int  dc_gpu_hw_prim(const DcPrim* p);   /* 1: drawn by the host; 2: also draw it into VRAM */

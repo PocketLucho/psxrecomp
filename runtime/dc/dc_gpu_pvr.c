@@ -1437,13 +1437,31 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
             fv0 = p->v[k].v < fv0 ? p->v[k].v : fv0; fv1 = p->v[k].v > fv1 ? p->v[k].v : fv1;
         }
     }
+    /* Mirrored 2D art (window corners and right edges drawn with the
+       texture flipped): the PlayStation takes a pixel's texel at its
+       top-left corner, the PowerVR at its centre, which on a decreasing
+       coordinate lands one texel further: start that axis a texel up. */
+    float mu = 0.0f, mv = 0.0f;
+    if (p->tex && !rtt && !s_filter) {
+        const DcPrimVtx *a0 = &p->v[0], *a1 = &p->v[1], *a2 = &p->v[2];
+        const float ex1 = (float)(a1->x - a0->x), ey1 = (float)(a1->y - a0->y);
+        const float ex2 = (float)(a2->x - a0->x), ey2 = (float)(a2->y - a0->y);
+        const float det = ex1 * ey2 - ex2 * ey1;
+        if (det != 0.0f) {
+            const float du1 = (float)(a1->u - a0->u), du2 = (float)(a2->u - a0->u);
+            const float dv1 = (float)(a1->v - a0->v), dv2 = (float)(a2->v - a0->v);
+            const float dudx = (du1 * ey2 - du2 * ey1) / det, dvdy = (dv2 * ex1 - dv1 * ex2) / det;
+            if (dudx < -0.01f) mu = 0.99f;
+            if (dvdy < -0.01f) mv = 0.99f;
+        }
+    }
     for (int k = 0; k < p->n; k++, o++) {
         const DcPrimVtx* v = &p->v[k];
         o->flags = k == p->n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         o->x = ((float)v->x - fox) * s_sx;
         o->y = ((float)v->y - foy) * s_sy;
         o->z = 1.0f;
-        float tu = (float)v->u, tv = (float)v->v;
+        float tu = (float)v->u + mu, tv = (float)v->v + mv;
         if (fu1 - fu0 >= 2) tu += v->u == fu0 ? 0.5f : v->u == fu1 ? -0.5f : 0.0f;
         if (fv1 - fv0 >= 2) tv += v->v == fv0 ? 0.5f : v->v == fv1 ? -0.5f : 0.0f;
         o->u = tu * su + bu;
@@ -1460,13 +1478,13 @@ int dc_gpu_hw_prim(const DcPrim* p)
     if (!g_dc_pvr_on) return 0;
 #ifdef DC_PRIMLOG
     /* window prims, kept in RAM (a ring of lines after a marker) for a RAM dump */
-    if (s_frame % 30 == 0 && ((p->semi && p->semi_mode == 2) || (p->tex && p->tp_x >= 896 && p->tp_y < 256))) {
+    if (s_frame % 30 == 0) {
         int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
         for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
         char* b = pl_line();
-        snprintf(b, 192, "[pl %u #%u] n%d t%d d%d s%d/%d g%d raw%d %d,%d-%d,%d c%02x%02x%02x tp%u,%u clut%u,%u uv%d,%d/%d,%d/%d,%d/%d,%d tw%d,%d@%d,%d clip%d,%d-%d,%d\n", s_frame, s_plnl, p->n, p->tex, p->depth, p->semi, p->semi_mode, p->gouraud, p->raw,
+        snprintf(b, 192, "[pl %u #%u] n%d t%d d%d s%d/%d g%d raw%d %d,%d-%d,%d c%02x%02x%02x tp%u,%u clut%u,%u uv%d,%d/%d,%d/%d,%d/%d,%d tw%d,%d@%d,%d m%x,%x o%x,%x clip%d,%d-%d,%d\n", s_frame, s_plnl, p->n, p->tex, p->depth, p->semi, p->semi_mode, p->gouraud, p->raw,
                  x0, y0, x1, y1, p->v[0].r, p->v[0].g, p->v[0].b, p->tp_x, p->tp_y, p->clut_x, p->clut_y,
-                 p->v[0].u, p->v[0].v, p->v[1].u, p->v[1].v, p->v[2].u, p->v[2].v, p->v[3].u, p->v[3].v, p->tw_w, p->tw_h, p->tw_u0, p->tw_v0, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
+                 p->v[0].u, p->v[0].v, p->v[1].u, p->v[1].v, p->v[2].u, p->v[2].v, p->v[3].u, p->v[3].v, p->tw_w, p->tw_h, p->tw_u0, p->tw_v0, p->tw_mx, p->tw_my, p->tw_ox, p->tw_oy, p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
     }
 #endif
     int rtt = 0, atx = (int)p->tp_x, aty = (int)p->tp_y;
