@@ -299,6 +299,19 @@ static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t
     return e->tex;
 }
 
+/* The PowerVR draws frame N while frame N+1 is built: a texture drawn in
+   the previous frame must not be rewritten until that render is over, or
+   its sprites show the new contents for a frame (on the console only;
+   emulators render at once). Waits at most once a frame. */
+static uint32_t s_render_waited;
+static void before_rewrite(uint32_t used)
+{
+    if (used + 1 == s_frame && s_render_waited != s_frame) {
+        pvr_wait_render_done();
+        s_render_waited = s_frame;
+    }
+}
+
 static pvr_ptr_t texture_for(const DcPrim* p)
 {
 #ifdef DC_LOG
@@ -338,11 +351,12 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     for (int i = s_tex0; i < s_ntex; i++) {
         TexEnt* e = &s_tex[i];
         if (e->key == key && e->win == win && banded) {
+            const uint32_t was = e->used;
             e->used = s_frame;
             if (depth < 2 && cs != e->cst) {
                 e->cst = cs;
                 uint32_t h = clut_hash(p);
-                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells);
+                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells); before_rewrite(was);
 #ifdef DC_LOG
                     g_dc_tex_stat[1]++;
 #endif
@@ -351,7 +365,7 @@ static pvr_ptr_t texture_for(const DcPrim* p)
             for (int b = b0; b <= b1; b++) {
                 uint32_t bs = stamp_of((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16);
                 if (bs != e->bst[b]) {
-                    e->bst[b] = bs; e->cells[b] = 0;
+                    e->bst[b] = bs; e->cells[b] = 0; before_rewrite(was);
 #ifdef DC_LOG
                     g_dc_tex_stat[2]++;
 #endif
@@ -403,6 +417,7 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     g_dc_tex_stat[3]++;
 #endif
     TexEnt* e = &s_tex[victim];
+    before_rewrite(e->used);
     /* plain CPU copy: the store queues are busy feeding the TA */
     if (banded) {
         memset(e->cells, 0, sizeof e->cells);
@@ -498,6 +513,7 @@ static pvr_ptr_t page4_for(const DcPrim* p)
                     uint32_t g = g_dc_vram_gen[(by0 + b) & 31][bx];
                     if (g == e->gen[b]) continue;
                     e->gen[b] = g;
+                    before_rewrite(e->used);
                     for (int y = b * 16; y < b * 16 + 16; y += 2) {
                         const uint16_t* r0 = &g_dc_vram[((p->tp_y + (uint32_t)y) & 511) << 10];
                         const uint16_t* r1 = &g_dc_vram[((p->tp_y + (uint32_t)y + 1) & 511) << 10];
@@ -934,7 +950,7 @@ static void hud_draw(void)
     pvr_vertex_t vx;
     for (int k = 0; k < 4; k++) {
         vx.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-        vx.x = 8.0f + (float)(cx[k] * 384); vx.y = 8.0f + (float)(cy[k] * 48); vx.z = 1.0f;
+        vx.x = 40.0f + (float)(cx[k] * 384); vx.y = 36.0f + (float)(cy[k] * 48);  /* inside a CRT's visible area */ vx.z = 1.0f;
         vx.u = (float)(cx[k] * 384) * (1.0f / 512.0f);
         vx.v = (float)(cy[k] * 48) * (1.0f / 64.0f);
         vx.argb = 0xFFFFFFFFu; vx.oargb = 0;
