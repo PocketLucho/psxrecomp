@@ -242,3 +242,6 @@ void dc_host_snd_update(int ch, unsigned freq, unsigned vol, unsigned pan) { (vo
 void dc_host_snd_stop(int ch) { (void)ch; }
 void dc_host_snd_reverb(unsigned level) { (void)level; }
 void dc_host_snd_send(int ch, unsigned level) { (void)ch; (void)level; }
+
+/* Converted movies are played by the Dreamcast host only. */
+int dc_host_movie_play(uint32_t lba, uint32_t* resume) { (void)lba; (void)resume; return 0; }

@@ -342,6 +342,7 @@ void dc_cd_dump_recent(void)
 #define XG_STR_N    0x801E8A18u
 #define XG_STR_W    0x801E89F8u
 static int s_cd_hold;
+static uint32_t s_cd_skip_to;           /* after the next frame: a played movie's last frames */
 static uint32_t ram32(uint32_t a) { uint32_t v; memcpy(&v, g_dc_ram + (a & 0x1FFFFCu), 4); return v; }
 static int str_ring_room(const uint8_t* h)
 {
@@ -402,6 +403,7 @@ static void cd_next_sector(void)
         uint16_t sn = (uint16_t)(h[4] | h[5] << 8), sc = (uint16_t)(h[6] | h[7] << 8);
         s_cd_str = (s_cd_mode & 0x40) && h[0] == 0x60 && h[1] == 0x01 && h[2] == 0x01 && h[3] == 0x80;
         s_cd_burst = s_cd_str && sn + 1u < sc;
+        if (s_cd_skip_to && s_cd_str && sn + 1u == sc) { s_cd_lba = s_cd_skip_to; s_cd_skip_to = 0; }
         s_cd_ready_t = dc_host_ticks_us();
     }
 #ifdef DC_LOG
@@ -539,6 +541,7 @@ static void cd_command(uint8_t cmd)
     uint8_t st = s_cd_stat = s_cd_reading ? 0x22 : 0x02;
     switch (cmd) {
     case 0x02:                           /* Setloc mm:ss:ff (BCD) */
+        s_cd_skip_to = 0;
         if (s_cd_nparam >= 3)
             s_cd_lba = (bcd(s_cd_param[0]) * 60 + bcd(s_cd_param[1])) * 75 + bcd(s_cd_param[2]) - 150;
 #ifdef DC_LOG
@@ -571,6 +574,18 @@ static void cd_command(uint8_t cmd)
     case 0x07: case 0x08: case 0x09: case 0x0A: case 0x15: case 0x16:
         cd_respond(3, 1, &st); cd_respond(2, 1, &st); break;   /* MotorOn/Stop/Pause/Init/SeekL/SeekP */
     case 0x06: case 0x1B:                /* ReadN/ReadS */
+        /* a movie starting: played from its converted copy, if there is one */
+        if (s_cd_mode & 0x40) { extern int dc_host_movie_play(uint32_t, uint32_t*); uint32_t r;
+            if (dc_host_movie_play(s_cd_lba, &r)) {
+                /* the game's player takes a stream from its first frame
+                   only: it gets that one, then the last ones */
+                s_cd_skip_to = r;
+                /* libetc's VBlank count (VSync(-1)): the player times its
+                   frames by it */
+                extern unsigned g_dc_movie_vblanks;
+                uint32_t vc = ram32(0x80058960u) + g_dc_movie_vblanks;
+                memcpy(g_dc_ram + (0x80058960u & 0x1FFFFCu), &vc, 4);
+            } }
         cd_respond(3, 1, &st);
         s_cd_reading = 1;
         s_cd_next_us = dc_host_ticks_us() + 20000u;   /* seek time */

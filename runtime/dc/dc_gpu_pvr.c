@@ -1263,6 +1263,76 @@ static void show_depth24(const DcGpuDisplay* d)
     scene_close();
 }
 
+/* A frame of a converted movie (dc_host_kos.c plays them): planar YCbCr
+   4:2:0 (studio range, BT.601) into the 24-bit texture as RGB565, shown at
+   twice its size, centred. */
+static int16_t s_yuv_rv[256], s_yuv_gu[256], s_yuv_gv[256], s_yuv_bu[256], s_yuv_y[256];
+static uint8_t s_yuv_clip[1024];
+void dc_gpu_pvr_movie_frame(const uint8_t* yp, const uint8_t* cbp, const uint8_t* crp,
+                            int w, int h, int ys, int cs)
+{
+    if (!g_dc_pvr_on) return;
+    if (!s_tex24) s_tex24 = pvr_mem_malloc(512 * 256 * 2);
+    if (!s_tex24) return;
+    if (!s_yuv_clip[1023]) {
+        for (int i = 0; i < 256; i++) {
+            const int c = i - 128;
+            s_yuv_rv[i] = (int16_t)((c * 1634 + 512) >> 10);      /* 1.596 */
+            s_yuv_gu[i] = (int16_t)((c * 401 + 512) >> 10);       /* 0.392 */
+            s_yuv_gv[i] = (int16_t)((c * 833 + 512) >> 10);       /* 0.813 */
+            s_yuv_bu[i] = (int16_t)((c * 2066 + 512) >> 10);      /* 2.017 */
+            s_yuv_y[i] = (int16_t)(((i - 16) * 1192 + 512) >> 10); /* 1.164 */
+        }
+        for (int i = 0; i < 1024; i++) { int v = i - 384; s_yuv_clip[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+    }
+    if (w > 512) w = 512;
+    if (h > 256) h = 256;
+    pvr_wait_render_done();             /* the last frame may still be drawn from it */
+    static uint16_t line[2][512] __attribute__((aligned(32)));
+    const uint8_t* cl = s_yuv_clip + 384;
+    const int bytes = (w * 2 + 31) & ~31;
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t* cb = cbp + (y >> 1) * cs;
+        const uint8_t* cr = crp + (y >> 1) * cs;
+        for (int k = 0; k < 2; k++) {
+            const uint8_t* yr = yp + (y + k) * ys;
+            uint16_t* o = line[k];
+            for (int x = 0; x < w; x += 2) {
+                const int u = cb[x >> 1], v = cr[x >> 1];
+                const int rv = s_yuv_rv[v], g = s_yuv_gu[u] + s_yuv_gv[v], bu = s_yuv_bu[u];
+                int l = s_yuv_y[yr[x]];
+                o[x] = (uint16_t)((cl[l + rv] >> 3) << 11 | (cl[l - g] >> 2) << 5 | cl[l + bu] >> 3);
+                l = s_yuv_y[yr[x + 1]];
+                o[x + 1] = (uint16_t)((cl[l + rv] >> 3) << 11 | (cl[l - g] >> 2) << 5 | cl[l + bu] >> 3);
+            }
+            sq_cpy((uint8_t*)s_tex24 + (y + k) * 1024, o, (size_t)bytes);
+        }
+    }
+    scene_open_ex(0, 0, 1);
+    DcPrim p; memset(&p, 0, sizeof p);
+    p.n = 4; p.tex = 1; p.raw = 1; p.depth = 3;
+#ifndef DC_PVR_NO_FILTER
+    s_filter = 1;
+#endif
+    send_header_ex(&p, s_tex24, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 512, 256);
+    s_filter = 0;
+    const float sw = (float)(w * 2), sh = (float)(h * 2);
+    const float x0 = (640.0f - sw) * 0.5f, y0 = (480.0f - sh) * 0.5f;
+    const int cx[4] = {0, 1, 0, 1}, cy[4] = {0, 0, 1, 1};
+    pvr_vertex_t vx;
+    for (int k = 0; k < 4; k++) {
+        vx.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        vx.x = x0 + (float)cx[k] * sw; vx.y = y0 + (float)cy[k] * sh; vx.z = 1.0f;
+        vx.u = (float)(cx[k] * w) * (1.0f / 512.0f);
+        vx.v = (float)(cy[k] * h) * (1.0f / 256.0f);
+        vx.argb = 0xFFFFFFFFu; vx.oargb = 0;
+        ta_put(&vx, sizeof vx);
+    }
+    s_prims = 0;
+    scene_close();
+    s_gen24 = ~0u;
+}
+
 /* Called every VBlank: a game that draws without flipping still gets
    its picture shown. */
 static void dc_gpu_pvr_vblank_(void);

@@ -190,7 +190,10 @@ static int hd_find(const char* path, uint32_t* fad, uint32_t* size)
     return 0;
 }
 
-uint64_t dc_host_ticks_us(void) { return timer_us_gettime64(); }
+/* Guest time: stopped while a converted movie plays (the game is blocked
+   in the CD command that started it, and its timeouts must not run). */
+static uint64_t s_pause_us;
+uint64_t dc_host_ticks_us(void) { return timer_us_gettime64() - s_pause_us; }
 
 int dc_host_read_file(const char* path, void** data, size_t* size)
 {
@@ -711,6 +714,139 @@ int main(int argc, char** argv)
     void* rv = 0;
     thd_join(t, &rv);
     return (int)(intptr_t)rv;
+}
+
+/* ---- converted movies -------------------------------------------------
+ * make_gdi.py turns each movie of the disc (an STR stream: MDEC frames and
+ * XA audio, read in real time) into MPEG-1 video + MP2 audio (MV/Mnnnnnn.MPG,
+ * nnnnnn = its first LBA on the PS1 disc; MV/INDEX.BIN lists first and last
+ * LBAs). When the game starts streaming a movie, the CD emulation hands it
+ * here: it plays in full (START skips), then the game is given the movie's
+ * last frames, so its own player ends as it would. */
+#include <stddef.h>
+#define PL_MPEG_IMPLEMENTATION
+#define PLM_NO_STDIO
+#include "pl_mpeg.h"
+
+void dc_gpu_pvr_movie_frame(const uint8_t* y, const uint8_t* cb, const uint8_t* cr, int w, int h, int ys, int cs);
+typedef struct { uint32_t fad, size, off; } MvSrc;
+static uint8_t s_mv_chunk[16384] __attribute__((aligned(32)));
+static void mv_load(plm_buffer_t* b, void* user)
+{
+    MvSrc* m = user;
+    if (m->off >= m->size) { plm_buffer_signal_end(b); return; }
+    uint32_t n = m->size - m->off;
+    if (n > sizeof s_mv_chunk) n = sizeof s_mv_chunk;
+    if (hd_read(m->fad, m->off, s_mv_chunk, n)) { plm_buffer_signal_end(b); return; }
+    m->off += n;
+    plm_buffer_write(b, s_mv_chunk, n);
+}
+
+static uint32_t* s_mv_index;            /* first, last LBA pairs */
+static unsigned s_mv_n;
+static int s_mv_tried;
+
+static int mv_start_pressed(void)
+{
+    maple_device_t* dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+    if (!dev) return 0;
+    cont_state_t* st = (cont_state_t*)maple_dev_status(dev);
+    return st && (st->buttons & CONT_START);
+}
+
+/* The first sector of the last-but-one frame of the stream ending at `last`. */
+#ifndef MV_BACK
+#define MV_BACK 2
+#endif
+static uint32_t mv_tail(uint32_t first, uint32_t last)
+{
+    static uint8_t sec[2352];
+    int found = 0;
+    for (uint32_t l = last; l > first && l + 40u * MV_BACK + 200u > last; l--) {
+        if (dc_host_cd_read_sector(l, sec)) break;
+        const uint8_t* h = sec + 24;
+        if (h[0] == 0x60 && h[1] == 0x01 && h[2] == 0x01 && h[3] == 0x80 && h[4] == 0 && h[5] == 0)
+            if (++found == MV_BACK) return l;
+    }
+    return last > first + 20 ? last - 20 : first;
+}
+
+unsigned g_dc_movie_vblanks;            /* VBlanks the last movie lasted */
+int dc_host_movie_play(uint32_t lba, uint32_t* resume)
+{
+    if (!s_mv_tried) {
+        s_mv_tried = 1;
+        uint32_t fad, n;
+        if (hd_find("MV/INDEX.BIN", &fad, &n) == 0 && n >= 8 && n < 4096) {
+            s_mv_index = malloc(n);
+            if (s_mv_index && hd_read(fad, 0, s_mv_index, n) == 0) s_mv_n = n / 8;
+        }
+    }
+    unsigned i;
+    for (i = 0; i < s_mv_n; i++)
+        if (lba + 4 >= s_mv_index[i * 2] && lba < s_mv_index[i * 2] + 16) break;
+    if (i == s_mv_n) return 0;
+    const uint32_t first = s_mv_index[i * 2], last = s_mv_index[i * 2 + 1];
+    /* the game's player may start the stream again right after: it was
+       played, go on with its end */
+    static uint32_t played_first = ~0u; static uint64_t played_t;
+    if (first == played_first && timer_us_gettime64() - played_t < 5000000u) { *resume = mv_tail(first, last); return 1; }
+    char name[32]; snprintf(name, sizeof name, "MV/M%06u.MPG", (unsigned)first);
+    static MvSrc src;
+    if (hd_find(name, &src.fad, &src.size)) return 0;
+    src.off = 0;
+    plm_buffer_t* buf = plm_buffer_create_with_capacity(64 * 1024);
+    if (!buf) return 0;
+    plm_buffer_set_load_callback(buf, mv_load, &src);
+    plm_t* p = plm_create_with_buffer(buf, 1);
+    if (!p) return 0;
+    plm_set_audio_enabled(p, 1);
+    plm_set_loop(p, 0);
+    { char b[80]; snprintf(b, sizeof b, "[mv] playing %s (%u bytes)\n", name, (unsigned)src.size); dbgio_write_str(b); }
+    const unsigned rate = (unsigned)plm_get_samplerate(p);
+    static int16_t pcm[1152 * 2];
+    if (rate) dc_host_audio_push(pcm, 0, rate);     /* the stream at the movie's rate (restarts the ring) */
+    const unsigned a0 = s_aud_w;
+    int audio_done = !rate, held = mv_start_pressed();
+    const uint64_t t0 = timer_us_gettime64();
+    unsigned shown = 0, frames = 0;
+    for (;;) {
+        /* keep about a third of a second of sound queued */
+        while (!audio_done && s_aud_w - s_aud_r < rate / 3) {
+            plm_samples_t* sm = plm_decode_audio(p);
+            if (!sm) { audio_done = 1; break; }
+            for (unsigned k = 0; k < sm->count * 2; k++) {
+                float v = sm->interleaved[k] * 32767.0f;
+                pcm[k] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
+            }
+            dc_host_audio_push(pcm, sm->count, rate);
+        }
+        plm_frame_t* f = plm_decode_video(p);
+        if (!f) break;
+        frames++;
+        /* the clock: sound played so far, else the timer (15 frames a second) */
+        const uint64_t due = (uint64_t)frames * 1000000u / 15u;
+        for (;;) {
+            uint64_t now = rate && !audio_done ? (uint64_t)(s_aud_r - a0) * 1000000u / rate : timer_us_gettime64() - t0;
+            if (now + 2000u >= due || now > due + 200000u) {
+                if (now < due + 2u * 66667u) { dc_gpu_pvr_movie_frame(f->y.data, f->cb.data, f->cr.data, (int)f->width, (int)f->height, (int)f->y.width, (int)f->cb.width); shown++; }
+                break;
+            }
+            audio_poll();
+            thd_sleep(1);
+        }
+        int st = mv_start_pressed();
+        if (st && !held) break;
+        held = st;
+    }
+    plm_destroy(p);
+    *resume = mv_tail(first, last);
+    played_first = first; played_t = timer_us_gettime64();
+    s_pause_us += played_t - t0;                    /* the game did not see that time */
+    g_dc_movie_vblanks = (unsigned)((played_t - t0) * 60u / 1000000u);
+    (void)dc_host_take_vblanks();
+    { char b[80]; snprintf(b, sizeof b, "[mv] %u frames decoded, %u shown, resume at %u\n", frames, shown, (unsigned)*resume); dbgio_write_str(b); }
+    return 1;
 }
 
 /* ---- memory card on the VMU ------------------------------------------- */
