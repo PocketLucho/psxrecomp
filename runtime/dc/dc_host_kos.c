@@ -37,7 +37,7 @@
 
 /* Release builds keep the serial port silent (KOS banner included): every
    byte out of it costs CPU time. Build with -DDC_LOG for the debug output. */
-#ifdef DC_LOG
+#if defined(DC_LOG) || defined(DC_PROFILE)
 KOS_INIT_FLAGS(INIT_DEFAULT);
 #else
 KOS_INIT_FLAGS(INIT_DEFAULT | INIT_QUIET);
@@ -606,6 +606,9 @@ static void perf_report(const DcGpuDisplay* d)
             dbgio_write_str(b);
         }
         g_prof_n = 0;
+#endif
+#ifdef DC_CONVSTAT
+        { void dc_convstat_dump(void); dc_convstat_dump(); }
 #endif
     }
 #endif

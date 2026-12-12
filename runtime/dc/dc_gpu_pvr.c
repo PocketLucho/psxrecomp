@@ -125,8 +125,18 @@ static int s_ntex;
 /* Full pages (banded) keep a stamp per 16-row band and the CLUT's block
    stamp and contents hash, so a write elsewhere on the page or in the CLUT
    row only redoes what it touched. */
-typedef struct { uint32_t key, win, stamp, used, cst, chash; uint16_t cells[16]; uint32_t bst[16]; pvr_ptr_t tex; } TexEnt;
+typedef struct { uint32_t key, win, stamp, used, cst, chash; uint16_t cells[16]; uint32_t bst[16]; pvr_ptr_t tex;
+#ifdef DC_CONVSTAT
+ uint32_t bh[16], fh;
+#endif
+} TexEnt;
 static TexEnt s_tex[NTEX];
+/* Frame in which a light frame ran out of texture slots: with two of the
+   render targets on loan only a few are left, and a text screen using six
+   8-bit pages/CLUTs reconverted all of them every frame (and overwrote
+   textures still to be drawn). Light frames keep the slots for a while. */
+static uint32_t s_starved = ~0u >> 1;
+#define STARVE_HOLD 240
 /* Light frames render to a texture and start from the last picture
    (s_fbk, see scene_open_ex); the two extra targets they need are the
    memory of the first LEND_SLOTS texture slots, lent while they last. */
@@ -174,6 +184,13 @@ static uint32_t stamp_of(int x, int w, int y, int h)
     return s;
 }
 
+/* window size and offset (offsets are multiples of 8) */
+static inline uint32_t win_key(const DcPrim* p)
+{
+    return (uint32_t)(win_w(p) & 511) | (uint32_t)(win_h(p) & 511) << 9 |
+           (uint32_t)((p->tw_u0 >> 3) & 31) << 18 | (uint32_t)((p->tw_v0 >> 3) & 31) << 23;
+}
+
 static uint32_t clut_hash(const DcPrim* p)
 {
     const uint16_t* cl = &g_dc_vram[(p->clut_y & 511) << 10];
@@ -185,8 +202,39 @@ static uint32_t clut_hash(const DcPrim* p)
 
 /* Convert rows y0..y1-1 of a full page (window-less), or the whole texture
    for texture windows and VRAM blits. */
+#ifdef DC_CONVSTAT
+typedef struct { uint32_t k; uint32_t n, calls; } CvSt; static CvSt s_cv[32];
+static unsigned s_cvh[4];
+static uint32_t area_hash(int x, int w, int y, int h)
+{
+    uint32_t hh = 2166136261u;
+    for (int v = 0; v < h; v++) { const uint16_t* r = &g_dc_vram[((y + v) & 511) << 10];
+        for (int u = 0; u < w; u++) hh = (hh ^ r[(x + u) & 1023]) * 16777619u; }
+    return hh;
+}
+unsigned g_tile_st[8]; uint32_t g_tile_seen[2][512]; unsigned g_tile_n[2], g_tile_fr;
+void dc_convstat_dump(void)
+{
+    char b[96];
+    { extern int dc_pvr_pagestat(int*, int*, int*); int np, live, sm; int nt = dc_pvr_pagestat(&np, &live, &sm);
+      snprintf(b, sizeof b, "[pages] slots %d pages %d live2 %d small %d\n", nt, np, live, sm); dbgio_write_str(b); }
+    snprintf(b, sizeof b, "[tile] hit %u stamp %u new %u full %u maxkeys64 %u maxkeys128 %u waits %u\n", g_tile_st[0], g_tile_st[1], g_tile_st[2], g_tile_st[4], g_tile_st[5], g_tile_st[6]); dbgio_write_str(b); memset(g_tile_st, 0, sizeof g_tile_st);
+    snprintf(b, sizeof b, "[cvh] band same %u diff %u  starved light %u heavy %u\n", s_cvh[0], s_cvh[1], s_cvh[2], s_cvh[3]); dbgio_write_str(b); memset(s_cvh, 0, sizeof s_cvh);
+    for (int i = 0; i < 32; i++) if (s_cv[i].calls) {
+        snprintf(b, sizeof b, "[cv] d%u tp=%u,%u win=%ux%u texels %u calls %u\n", s_cv[i].k >> 28, (s_cv[i].k >> 18) & 1023, (s_cv[i].k >> 9) & 511, (s_cv[i].k & 511) ? 0 : 0, 0u, s_cv[i].n, s_cv[i].calls);
+        dbgio_write_str(b);
+    }
+    memset(s_cv, 0, sizeof s_cv);
+}
+#endif
 static void convert(const DcPrim* p, int y0, int y1, int x0, int x1)
 {
+#ifdef DC_CONVSTAT
+    { uint32_t k = (uint32_t)(p->depth & 15) << 28 | (p->tp_x & 1023) << 18 | (p->tp_y & 511) << 9;
+      int ww = win_w(p), wh = win_h(p); uint32_t n = (ww < 256 || wh < 256 || p->depth == 3) ? (uint32_t)(p->depth == 3 ? 65536 : ww * wh) : (uint32_t)((y1 - y0) * (x1 - x0));
+      int i; for (i = 0; i < 31 && s_cv[i].calls && s_cv[i].k != k; i++) ;
+      s_cv[i].k = k; s_cv[i].n += n; s_cv[i].calls++; }
+#endif
     if (p->depth == 3) {            /* VRAM as is, opaque (copies and uploads) */
         uint16_t* o = s_conv;
         for (int v = 0; v < 256; v++) {
@@ -271,7 +319,7 @@ static unsigned s_pstat[7];         /* paletted pages converted, banks loaded, f
    of 8 KB of their own instead of a 128 KB slot each: a dialog window uses
    a dozen of them a frame, twice that with its opaque texels apart, and
    running out of slots made later ones overwrite tiles still to be drawn. */
-#define NSMALL 48
+#define NSMALL 112
 #define SMALL_BYTES (64 * 64 * 2)
 typedef struct { uint32_t key, win, stamp, used; pvr_ptr_t tex; } SmallEnt;
 static SmallEnt s_small[NSMALL];
@@ -279,15 +327,37 @@ static int s_nsmall;
 static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t st)
 {
     int victim = -1;
+#ifdef DC_CONVSTAT
+    extern unsigned g_tile_st[8]; int seen = 0;
+#endif
+    /* the cell this key had last: most lookups end here */
+    static uint8_t hint[256];
+    const unsigned h = ((key ^ win * 0x9E3779B1u) * 0x9E3779B1u) >> 24;
+    {   SmallEnt* e = &s_small[hint[h] < s_nsmall ? hint[h] : 0];
+        if (e->key == key && e->win == win && e->stamp == st) { e->used = s_frame;
+#ifdef DC_CONVSTAT
+            g_tile_st[0]++;
+#endif
+            return e->tex; } }
     for (int i = 0; i < s_nsmall; i++) {
         SmallEnt* e = &s_small[i];
         if (e->key == key && e->win == win) {
-            if (e->stamp == st) { e->used = s_frame; return e->tex; }
+#ifdef DC_CONVSTAT
+            seen = 1;
+#endif
+            if (e->stamp == st) { e->used = s_frame; hint[h] = (uint8_t)i;
+#ifdef DC_CONVSTAT
+                g_tile_st[0]++;
+#endif
+                return e->tex; }
             if (s_frame - e->used >= 2) { victim = i; break; }     /* refresh in place */
             continue;               /* changed but still drawn from: another cell */
         }
         if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_small[victim].used)) victim = i;
     }
+#ifdef DC_CONVSTAT
+    g_tile_st[victim < 0 ? 3 : seen ? 1 : 2]++;
+#endif
     if (victim < 0) return 0;
     SmallEnt* e = &s_small[victim];
     convert(p, 0, 256, 0, 256);
@@ -296,6 +366,7 @@ static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t
     const int words = win_w(p) * win_h(p) / 2;
     for (int i = 0; i < words; i += 4) { d[i] = sp[i]; d[i + 1] = sp[i + 1]; d[i + 2] = sp[i + 2]; d[i + 3] = sp[i + 3]; }
     e->key = key; e->win = win; e->stamp = st; e->used = s_frame;
+    hint[h] = (uint8_t)victim;
     return e->tex;
 }
 
@@ -307,12 +378,69 @@ static uint32_t s_render_waited;
 static void before_rewrite(uint32_t used)
 {
     if (used + 1 == s_frame && s_render_waited != s_frame) {
+#ifdef DC_CONVSTAT
+        { extern unsigned g_tile_st[8]; g_tile_st[6]++; }
+#endif
         pvr_wait_render_done();
         s_render_waited = s_frame;
     }
 }
 
+/* CLUT contents by stamp: a write anywhere in a CLUT's 64x16 VRAM block
+   changes its stamp (the world map animates some of its 30-odd CLUTs, all
+   in two blocks), so tiles are keyed on the contents, hashed once per
+   change. */
+#define NCLM 64
+typedef struct { uint32_t key, stamp, hash; } ClutMemo;
+static ClutMemo s_clm[NCLM];
+static uint32_t clut_id(const DcPrim* p)
+{
+    const uint32_t key = (p->clut_x >> 4) << 9 | (p->clut_y & 511) | (uint32_t)p->depth << 16;
+    const uint32_t st = stamp_of((int)p->clut_x, p->depth == 0 ? 16 : 256, (int)p->clut_y, 1);
+    ClutMemo* m = &s_clm[(key ^ key >> 6) & (NCLM - 1)];
+    if (m->key != key || m->stamp != st) { m->key = key; m->stamp = st; m->hash = clut_hash(p); }
+    return m->hash;
+}
+
+/* Side of the tile the last texture_for() gave (0: the primitive's own
+   window or page). */
+static int s_tile;
+#define TILE 64
+static pvr_ptr_t texture_for_(const DcPrim* p);
+/* 8- and 15-bit primitives of a full page whose texels lie in one 64x64
+   tile get that tile alone, as a 64x64 window, from the small cells: the
+   world map draws its ground from two 8-bit pages with some 30 CLUTs, one
+   full-page texture per page and CLUT, and ~20 slots could not hold a
+   frame's (each was reconverted several times a frame, and textures still
+   to be drawn were overwritten). */
 static pvr_ptr_t texture_for(const DcPrim* p)
+{
+    s_tile = 0;
+    if (p->depth == 1 || p->depth == 2) {
+        if (win_w(p) == 256 && win_h(p) == 256 && s_nsmall) {
+            int u0 = p->v[0].u, u1 = u0, v0 = p->v[0].v, v1 = v0;
+            for (int k = 1; k < p->n; k++) {
+                u0 = p->v[k].u < u0 ? p->v[k].u : u0; u1 = p->v[k].u > u1 ? p->v[k].u : u1;
+                v0 = p->v[k].v < v0 ? p->v[k].v : v0; v1 = p->v[k].v > v1 ? p->v[k].v : v1;
+            }
+            if (u0 >= 0 && v0 >= 0 && u1 <= 255 && v1 <= 255 && (u0 & -TILE) == (u1 & -TILE) && (v0 & -TILE) == (v1 & -TILE)) {
+                DcPrim q;
+                q.depth = p->depth; q.tp_x = p->tp_x; q.tp_y = p->tp_y; q.clut_x = p->clut_x; q.clut_y = p->clut_y;
+                q.tw_w = q.tw_h = TILE; q.tw_u0 = u0 & -TILE; q.tw_v0 = v0 & -TILE;
+                const int sh = p->depth == 1 ? 1 : 0;
+                uint32_t key = (uint32_t)p->depth << 30 | (p->tp_x >> 6) << 26 | (p->tp_y >> 8) << 25 | (uint32_t)s_clmask << 20;
+                if (p->depth == 1) key |= (p->clut_x >> 4) << 9 | (p->clut_y & 511);
+                uint32_t cs = p->depth == 1 ? clut_id(p) : 0;
+                uint32_t st = stamp_of((int)p->tp_x + (q.tw_u0 >> sh), TILE >> sh, (int)p->tp_y + q.tw_v0, TILE) * 31u + cs;
+                pvr_ptr_t t = small_for(&q, key, win_key(&q), st);
+                if (t) { s_tile = TILE; return t; }
+            }
+        }
+    }
+    return texture_for_(p);
+}
+
+static pvr_ptr_t texture_for_(const DcPrim* p)
 {
 #ifdef DC_LOG
     g_dc_tex_stat[4]++;
@@ -324,8 +452,7 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     else key |= (uint32_t)s_clmask << 20;
     int tw = depth == 3 ? 256 : 64 << depth;
     uint32_t cs = depth < 2 ? stamp_of((int)p->clut_x, depth == 0 ? 16 : 256, (int)p->clut_y, 1) : 0;
-    const uint32_t win = depth == 3 ? 0 : (uint32_t)(win_w(p) & 511) | (uint32_t)(win_h(p) & 511) << 9 |
-                         (uint32_t)(p->tw_u0 & 255) << 18 | (uint32_t)(p->tw_v0 & 63) << 26;
+    const uint32_t win = depth == 3 ? 0 : win_key(p);
     /* full pages are converted in cells of 16x16 texels, as primitives need them */
     const int banded = depth != 3 && win_w(p) == 256 && win_h(p) == 256;
     int b0 = 0, b1 = 15;
@@ -365,6 +492,9 @@ static pvr_ptr_t texture_for(const DcPrim* p)
             for (int b = b0; b <= b1; b++) {
                 uint32_t bs = stamp_of((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16);
                 if (bs != e->bst[b]) {
+#ifdef DC_CONVSTAT
+                    { uint32_t hh = area_hash((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16); s_cvh[hh == e->bh[b] ? 0 : 1]++; e->bh[b] = hh; }
+#endif
                     e->bst[b] = bs; e->cells[b] = 0; before_rewrite(was);
 #ifdef DC_LOG
                     g_dc_tex_stat[2]++;
@@ -402,6 +532,10 @@ static pvr_ptr_t texture_for(const DcPrim* p)
            may still be drawing that one) */
         if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_tex[victim].used)) victim = i;
     }
+    if (victim < 0 && s_fbk) s_starved = s_frame;   /* the lent slots are missed */
+#ifdef DC_CONVSTAT
+    if (victim < 0) s_cvh[s_fbk ? 2 : 3]++;
+#endif
     if (victim < 0) {               /* everything is in use: take the oldest */
         victim = s_tex0;
         for (int i = s_tex0 + 1; i < s_ntex; i++) if (s_tex[i].used < s_tex[victim].used) victim = i;
@@ -417,6 +551,11 @@ static pvr_ptr_t texture_for(const DcPrim* p)
     g_dc_tex_stat[3]++;
 #endif
     TexEnt* e = &s_tex[victim];
+#ifdef DC_CONVSTAT
+    { static unsigned nl; if (g_dc_pvr_stat[3] > 0 && s_frame % 64 == 0 && nl < 400) { nl++; char b[128];
+        snprintf(b, sizeof b, "[new %u] slot %d/%d-%d d%d tp=%u,%u clut=%u,%u win=%dx%d+%d,%d old key %08lx used %u\n", s_frame, victim, s_tex0, s_ntex, depth, p->tp_x, p->tp_y, p->clut_x, p->clut_y, win_w(p), win_h(p), p->tw_u0, p->tw_v0, (unsigned long)e->key, e->used); dbgio_write_str(b); } }
+
+#endif
     before_rewrite(e->used);
     /* plain CPU copy: the store queues are busy feeding the TA */
     if (banded) {
@@ -989,7 +1128,8 @@ static void scene_close(void)
     s_last_prims = s_prims;
     /* the next frame: light ones render to a texture (decided now, so that
        its first prim or fill already knows whether it clears) */
-    { int light = s_prims <= SHADOW_MAX && !s_dark && !s_rtt_want && !s_soft_frames;
+    { int light = s_prims <= SHADOW_MAX && !s_dark && !s_rtt_want && !s_soft_frames &&
+                  (uint32_t)(s_frame - s_starved) > STARVE_HOLD;
       s_fbk_next = light; }
 #ifdef DC_SHLOG
     if (s_frame % 8 == 0) { char b[128]; snprintf(b, sizeof b, "[sh %u] dark=%d prims=%u cl=%u sh=%d tex=%u flat=%u big=%u semi=%u d15=%u\n", s_frame, s_dark, s_prims, s_shl_cl, s_shadow, s_shl[0], s_shl[1], s_shl[2], s_shl[3], s_shl[4]); dbgio_write_str(b); }
@@ -1378,6 +1518,7 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     }
 #endif
     pvr_ptr_t tex = 0;
+    s_tile = 0;
     if (rtt) send_header_ex(p, s_rtt, RTT_FMT, RTT_W, RTT_H);
     else {
         int done = 0;
@@ -1396,7 +1537,11 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
             else s_pstat[2]++;
 #endif
         }
-        if (!done) { tex = p->tex ? texture_for(p) : 0; send_header(p, tex); }
+        if (!done) {
+            tex = p->tex ? texture_for(p) : 0;
+            if (s_tile) send_header_ex(p, tex, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, s_tile, s_tile);
+            else send_header(p, tex);
+        }
 #ifdef DC_PRIMLOG
         if (s_frame % 30 == 0 && p->tex && !done && win_w(p) < 256) {
             const volatile uint16_t* t = (const volatile uint16_t*)tex; char* b = pl_line(); int o = 0;
@@ -1438,7 +1583,7 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
         bu = (float)(atx - s_ox) * su; bv = (float)(aty - s_oy) * sv;
     } else {
         static float inv[257]; if (inv[1] == 0.0f) for (int i = 1; i <= 256; i++) inv[i] = 1.0f / (float)i;
-        su = inv[win_w(p)]; sv = inv[win_h(p)];
+        su = inv[s_tile ? s_tile : win_w(p)]; sv = inv[s_tile ? s_tile : win_h(p)];
     }
     const float fox = (float)s_ox, foy = (float)s_oy;
     /* Filtered: the texture is the whole 256x256 page, so at a primitive's
@@ -1802,6 +1947,14 @@ int dc_gpu_hw_copy(int sx, int sy, int dx, int dy, int w, int h)
     return 1;
 }
 
+#ifdef DC_CONVSTAT
+int dc_pvr_pagestat(int* np, int* live, int* sm)
+{
+    *np = s_npage; *live = 0; *sm = s_nsmall;
+    for (int i = 0; i < s_npage; i++) if (s_frame - s_page[i].used < 2) (*live)++;
+    return s_ntex;
+}
+#endif
 /* ---- init --------------------------------------------------------------- */
 int dc_gpu_pvr_init(void)
 {
@@ -1856,7 +2009,7 @@ int dc_gpu_pvr_init(void)
             s_small[s_nsmall].key = ~0u; s_small[s_nsmall].used = 0;
         } }
     for (; s_ntex < NTEX; s_ntex++) {
-        if (pvr_mem_available() < 1024 * 1024 + 256 * 256 * 2) break;    /* room for 4-bit pages */
+        if (pvr_mem_available() < 512 * 1024 + 256 * 256 * 2) break;     /* room for 4-bit pages */
         s_tex[s_ntex].tex = pvr_mem_malloc(256 * 256 * 2);
         if (!s_tex[s_ntex].tex) break;
         s_tex[s_ntex].key = ~0u; s_tex[s_ntex].used = 0;
