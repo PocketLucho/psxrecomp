@@ -357,6 +357,15 @@ uint16_t dc_host_pad_buttons(int port)
     if (b & CONT_B)          m |= 0x2000;
     if (b & CONT_A)          m |= 0x4000;
     if (b & CONT_X)          m |= 0x8000;
+    /* analog stick: past a dead zone it is the d-pad; pushed far, it also
+       holds B (Circle) to run */
+    if (!(m & 0x00F0)) {
+        const int jx = st->joyx, jy = st->joyy, ax = jx < 0 ? -jx : jx, ay = jy < 0 ? -jy : jy;
+        const int dz = 40;
+        if (ay > dz && ay * 5 > ax * 2) m |= jy < 0 ? 0x0010 : 0x0040;
+        if (ax > dz && ax * 5 > ay * 2) m |= jx < 0 ? 0x0080 : 0x0020;
+        if ((m & 0x00F0) && (ax > 100 || ay > 100)) m |= 0x2000;
+    }
     return m;
 }
 
@@ -369,7 +378,7 @@ static int16_t s_aud[AUD_RING * 2];
 static unsigned s_aud_r, s_aud_w;           /* frame indices, free-running */
 static unsigned s_aud_rate;
 static snd_stream_hnd_t s_aud_hnd = SND_STREAM_INVALID;
-static int16_t s_aud_out[8192] __attribute__((aligned(32)));
+static int16_t s_aud_out[16384] __attribute__((aligned(32)));
 
 static void* aud_cb(snd_stream_hnd_t hnd, int req, int* recv)
 {
@@ -396,7 +405,7 @@ void dc_host_audio_push(const int16_t* lr, unsigned frames, unsigned rate)
 {
     if (s_aud_hnd == SND_STREAM_INVALID) {
         if (snd_stream_init() < 0) return;
-        s_aud_hnd = snd_stream_alloc(aud_cb, 16384);
+        s_aud_hnd = snd_stream_alloc(aud_cb, 32768);   /* room for a movie frame's decode between polls */
         if (s_aud_hnd == SND_STREAM_INVALID) return;
         snd_stream_volume(s_aud_hnd, 240);
     }
@@ -781,6 +790,7 @@ static void mv_load(plm_buffer_t* b, void* user)
     if (hd_read(m->fad, m->off, s_mv_chunk, n)) { plm_buffer_signal_end(b); return; }
     m->off += n;
     plm_buffer_write(b, s_mv_chunk, n);
+    audio_poll();                       /* a disc read can take a while */
 }
 
 static uint32_t* s_mv_index;            /* first, last LBA pairs */
@@ -857,7 +867,7 @@ int dc_host_movie_play(uint32_t lba, uint32_t* resume)
     uint64_t tbase = t0, a_seen_t = t0; unsigned a_seen = a0;
     for (;;) {
         /* keep about a third of a second of sound queued */
-        while (!audio_done && s_aud_w - s_aud_r < rate / 3) {
+        while (!audio_done && s_aud_w - s_aud_r < rate / 2) {
             plm_samples_t* sm = plm_decode_audio(p);
             if (!sm) { audio_done = 1; break; }
             for (unsigned k = 0; k < sm->count * 2; k++) {

@@ -298,7 +298,7 @@ uint16_t dc_cheats_pad(uint16_t m)
     const uint16_t press = (uint16_t)(m & ~s_prev);
     s_prev = m;
     const uint32_t g = menu_ctx();
-    s_title = overlay_is_title() && g && s_vbl - s_title_vbl < 4;
+    s_title = overlay_is_title() && g && s_vbl - s_title_vbl < 16;   /* the title may run at 15 fps */
     if (!s_title) { s_row4 = 0; s_menu = 0; s_audio_seen = 0; }
 
     if (s_debug) {
