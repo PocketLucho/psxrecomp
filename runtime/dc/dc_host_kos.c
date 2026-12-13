@@ -809,7 +809,11 @@ int dc_host_movie_play(uint32_t lba, uint32_t* resume)
     const unsigned a0 = s_aud_w;
     int audio_done = !rate, held = mv_start_pressed();
     const uint64_t t0 = timer_us_gettime64();
-    unsigned shown = 0, frames = 0;
+    unsigned shown = 0, frames = 0, late = 0;
+    /* the sound is the clock while it plays; if the stream stops taking
+       samples, the timer carries on from where it was */
+    int aclock = rate != 0;
+    uint64_t tbase = t0, a_seen_t = t0; unsigned a_seen = a0;
     for (;;) {
         /* keep about a third of a second of sound queued */
         while (!audio_done && s_aud_w - s_aud_r < rate / 3) {
@@ -827,9 +831,20 @@ int dc_host_movie_play(uint32_t lba, uint32_t* resume)
         /* the clock: sound played so far, else the timer (15 frames a second) */
         const uint64_t due = (uint64_t)frames * 1000000u / 15u;
         for (;;) {
-            uint64_t now = rate && !audio_done ? (uint64_t)(s_aud_r - a0) * 1000000u / rate : timer_us_gettime64() - t0;
+            const uint64_t tn = timer_us_gettime64();
+            if (aclock && !audio_done) {
+                if (s_aud_r != a_seen) { a_seen = s_aud_r; a_seen_t = tn; }
+                else if (tn - a_seen_t > 300000u) aclock = 0;
+            } else if (aclock) aclock = 0;
+            uint64_t now;
+            if (aclock) { now = (uint64_t)(s_aud_r - a0) * 1000000u / rate; tbase = tn - now; }
+            else now = tn - tbase;
             if (now + 2000u >= due || now > due + 200000u) {
-                if (now < due + 2u * 66667u) { dc_gpu_pvr_movie_frame(f->y.data, f->cb.data, f->cr.data, (int)f->width, (int)f->height, (int)f->y.width, (int)f->cb.width); shown++; }
+                /* late frames are not shown, but never more than two in a
+                   row: a decoder slower than the movie plays it slowly
+                   instead of holding one picture */
+                if (now < due + 2u * 66667u || late >= 2) { dc_gpu_pvr_movie_frame(f->y.data, f->cb.data, f->cr.data, (int)f->width, (int)f->height, (int)f->y.width, (int)f->cb.width); shown++; late = 0; }
+                else late++;
                 break;
             }
             audio_poll();
