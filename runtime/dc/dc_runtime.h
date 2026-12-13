@@ -28,6 +28,15 @@ extern volatile uint8_t g_dc_phase;
 #define DC_PHASE_END() do { } while (0)
 #endif
 
+/* HUD text lines: the speed meter, and with DC_PROFHUD the busiest code */
+#ifdef DC_PROFHUD
+#define DC_HUD_LINES 6
+#define DC_HUD_TEXH 256
+#else
+#define DC_HUD_LINES 2
+#define DC_HUD_TEXH 64
+#endif
+
 static inline uint32_t dc_phys(uint32_t a) { return a & 0x1FFFFFFFu; }
 static inline uint8_t* dc_ram_ptr(uint32_t a) { return g_dc_ram + (dc_phys(a) & 0x1FFFFFu); }
 uint32_t dc_read32(uint32_t a);

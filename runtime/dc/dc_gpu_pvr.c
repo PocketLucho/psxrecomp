@@ -1110,31 +1110,31 @@ void dc_gpu_hw_sync(int x, int y, int w, int h)
 
 #ifdef DC_PERFHUD
 #include <dc/biosfont.h>
-extern char g_dc_hud_text[2][64]; extern volatile unsigned g_dc_hud_gen;
+extern char g_dc_hud_text[DC_HUD_LINES][64]; extern volatile unsigned g_dc_hud_gen;
 static pvr_ptr_t s_hud_tex;
 static void hud_draw(void)
 {
     pvr_ptr_t tex = s_hud_tex; static unsigned gen = ~0u;
-    static uint16_t buf[512 * 48] __attribute__((aligned(32)));
+    static uint16_t buf[512 * 24 * DC_HUD_LINES] __attribute__((aligned(32)));
     if (!tex) return;
     if (gen != g_dc_hud_gen) {
         gen = g_dc_hud_gen;
         memset(buf, 0, sizeof buf);
-        for (int l = 0; l < 2; l++)
+        for (int l = 0; l < DC_HUD_LINES; l++)
             bfont_draw_str_ex(buf + l * 24 * 512, 512, 0xFFFFFF00u, 0xFF000000u, 16, true, g_dc_hud_text[l]);
         sq_cpy(tex, buf, sizeof buf);
     }
     DcPrim p; memset(&p, 0, sizeof p);
     p.n = 4; p.tex = 1; p.raw = 1; p.depth = 3;
     s_filter = 0;
-    send_header_ex(&p, tex, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 512, 64);
+    send_header_ex(&p, tex, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 512, DC_HUD_TEXH);
     const int cx[4] = {0, 1, 0, 1}, cy[4] = {0, 0, 1, 1};
     pvr_vertex_t vx;
     for (int k = 0; k < 4; k++) {
         vx.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-        vx.x = 40.0f + (float)(cx[k] * 384); vx.y = 36.0f + (float)(cy[k] * 48);  /* inside a CRT's visible area */ vx.z = 1.0f;
+        vx.x = 40.0f + (float)(cx[k] * 384); vx.y = 36.0f + (float)(cy[k] * 24 * DC_HUD_LINES);  /* inside a CRT's visible area */ vx.z = 1.0f;
         vx.u = (float)(cx[k] * 384) * (1.0f / 512.0f);
-        vx.v = (float)(cy[k] * 48) * (1.0f / 64.0f);
+        vx.v = (float)(cy[k] * 24 * DC_HUD_LINES) * (1.0f / DC_HUD_TEXH);
         vx.argb = 0xFFFFFFFFu; vx.oargb = 0;
         ta_put(&vx, sizeof vx);
     }
@@ -2119,7 +2119,7 @@ int dc_gpu_pvr_init(void)
     /* allocated first: the texture cache later takes what is left */
     s_tex24 = pvr_mem_malloc(512 * 256 * 2);
 #ifdef DC_PERFHUD
-    s_hud_tex = pvr_mem_malloc(512 * 64 * 2);
+    s_hud_tex = pvr_mem_malloc(512 * DC_HUD_TEXH * 2);
 #endif
     pvr_set_bg_color(0, 0, 0);
     /* K = 1: render targets read as opaque 1555; no dithering, which would

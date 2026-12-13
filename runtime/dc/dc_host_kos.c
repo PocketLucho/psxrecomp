@@ -273,6 +273,42 @@ static void on_vblank(uint32_t code, void* data)
     g_irq_pending = 1;
 }
 
+#ifdef DC_PROFHUD
+/* Console profile on the HUD: TMU1 samples the PC at 211 Hz; every few
+   seconds the busiest 256-byte blocks of code are listed (address bits
+   8-27), to be looked up in the build's ELF. */
+#define PH_N 2048
+static uint32_t s_ph_pc[PH_N]; static volatile unsigned s_ph_n;
+static void prof_tick(irq_t src, irq_context_t* c, void* data)
+{
+    (void)src; (void)data;
+    timer_clear(TMU1);
+    if (s_ph_n < PH_N) s_ph_pc[s_ph_n++] = c->pc >> 8;
+}
+static int ph_cmp(const void* a, const void* b) { uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b; return x < y ? -1 : x > y; }
+static void ph_report(char lines[][64], int nl)
+{
+    static uint32_t v[PH_N];
+    unsigned n = s_ph_n; if (n > PH_N) n = PH_N;
+    memcpy(v, s_ph_pc, n * 4); s_ph_n = 0;
+    qsort(v, n, 4, ph_cmp);
+    uint32_t top[12] = {0}, cnt[12] = {0};
+    for (unsigned i = 0; i < n;) {
+        unsigned j = i; while (j < n && v[j] == v[i]) j++;
+        uint32_t c = j - i;
+        for (int k = 0; k < 12; k++) if (c > cnt[k]) {
+            memmove(top + k + 1, top + k, (11 - k) * 4); memmove(cnt + k + 1, cnt + k, (11 - k) * 4);
+            top[k] = v[i]; cnt[k] = c; break; }
+        i = j;
+    }
+    if (!n) n = 1;
+    for (int l = 0; l < nl; l++) {
+        int o = 0;
+        for (int k = l * 3; k < l * 3 + 3 && k < 12; k++)
+            o += snprintf(lines[l] + o, 64 - o, "%05X %2u%% ", (unsigned)(top[k] & 0xFFFFFu), (unsigned)(cnt[k] * 100u / n));
+    }
+}
+#endif
 #ifdef DC_PROFILE
 /* PC samples from TMU1 at 211 Hz, a rate unrelated to the 60 Hz the game
    runs locked to (samples taken at VBlank always land at the same points
@@ -289,7 +325,7 @@ static void prof_tick(irq_t src, irq_context_t* c, void* data)
 void dc_host_start_vblank_timer(void)
 {
     vblank_handler_add(on_vblank, 0);
-#ifdef DC_PROFILE
+#if defined(DC_PROFILE) || defined(DC_PROFHUD)
     irq_set_handler(EXC_TMU1_TUNI1, prof_tick, 0);
     timer_prime(TMU1, 211, 1);
     timer_start(TMU1);
@@ -300,6 +336,7 @@ void dc_host_start_vblank_timer(void)
 /* Dreamcast pad to PS1 bits: A=Cross, B=Circle, X=Square, Y=Triangle,
  * Start=Start, L/R triggers=L1/R1, D-pad as is. Start+A+B+X+Y is left to
  * the BIOS-less environment (no reset combo). */
+static int s_mv_hide_start;             /* START skipped a movie: the game must not see it */
 uint16_t dc_host_pad_buttons(int port)
 {
     maple_device_t* dev = maple_enum_type(port, MAPLE_FUNC_CONTROLLER);
@@ -308,6 +345,7 @@ uint16_t dc_host_pad_buttons(int port)
     if (!st) return 0;
     uint32_t b = st->buttons;
     uint16_t m = 0;
+    if (port == 0 && s_mv_hide_start) { if (b & CONT_START) b &= ~CONT_START; else s_mv_hide_start = 0; }
     if (b & CONT_START)      m |= 0x0008;
     if (b & CONT_DPAD_UP)    m |= 0x0010;
     if (b & CONT_DPAD_RIGHT) m |= 0x0020;
@@ -536,7 +574,7 @@ extern uint32_t g_prof_pc[], g_prof_pr[]; extern volatile unsigned g_prof_n;
 /* On-screen speed meter: once a second, the frames the game finished, the
  * VBlanks it saw, and where the console spent its time (VBlank samples). */
 unsigned g_dc_hud_cnt[DC_PH_N];
-char g_dc_hud_text[2][64]; volatile unsigned g_dc_hud_gen;
+char g_dc_hud_text[DC_HUD_LINES][64]; volatile unsigned g_dc_hud_gen;
 static void hud_update(const DcGpuDisplay* d)
 {
     static unsigned polls, flips, last, lx = ~0u, ly = ~0u;
@@ -561,6 +599,9 @@ static void hud_update(const DcGpuDisplay* d)
       { extern unsigned g_dc_tex_stat[8]; snprintf(b, sizeof b, "[tex] cells=%u clutreset=%u bandreset=%u new=%u calls=%u stamps=%u\n", g_dc_tex_stat[0], g_dc_tex_stat[1], g_dc_tex_stat[2], g_dc_tex_stat[3], g_dc_tex_stat[4], g_dc_tex_stat[5]); dc_host_log(b); memset(g_dc_tex_stat, 0, sizeof g_dc_tex_stat); }
       { extern unsigned g_dc_adsr_stat[16]; unsigned* a = g_dc_adsr_stat; snprintf(b, sizeof b, "[adsr] A%u/%u D%u/%u S%u/%u R%u/%u adv%u calc%u fast%u run%u tight%u loop%u\n", a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13]); dc_host_log(b); memset(g_dc_adsr_stat, 0, sizeof g_dc_adsr_stat); }
       g0 = g_dc_stats.gte_ops; d0 = g_dc_stats.dispatches; w0 = g_dc_stats.gp0_words; }
+#endif
+#ifdef DC_PROFHUD
+    { static unsigned secs; if (++secs % 4 == 0) ph_report(g_dc_hud_text + 2, DC_HUD_LINES - 2); }
 #endif
     g_dc_hud_gen++;
     last = t; polls = flips = 0;
@@ -851,7 +892,9 @@ int dc_host_movie_play(uint32_t lba, uint32_t* resume)
             thd_sleep(1);
         }
         int st = mv_start_pressed();
-        if (st && !held) break;
+        /* the game's own player would take the same press as a skip of
+           the few frames it is given after this, and stop on a black screen */
+        if (st && !held) { s_mv_hide_start = 1; break; }
         held = st;
     }
     plm_destroy(p);
@@ -859,6 +902,11 @@ int dc_host_movie_play(uint32_t lba, uint32_t* resume)
     played_first = first; played_t = timer_us_gettime64();
     s_pause_us += played_t - t0;                    /* the game did not see that time */
     g_dc_movie_vblanks = (unsigned)((played_t - t0) * 60u / 1000000u);
+    /* skipped or not, the game's player is told the whole movie went by
+       (2x drive: 150 sectors a second); credited less, it waits on for
+       frames that never come */
+    { const unsigned full = (last - first + 1u) * 2u / 5u;
+      if (g_dc_movie_vblanks < full) g_dc_movie_vblanks = full; }
     (void)dc_host_take_vblanks();
     { char b[80]; snprintf(b, sizeof b, "[mv] %u frames decoded, %u shown, resume at %u\n", frames, shown, (unsigned)*resume); dbgio_write_str(b); }
     return 1;
