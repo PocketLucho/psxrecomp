@@ -1140,6 +1140,39 @@ static void hud_draw(void)
     }
 }
 #endif
+void dc_cheats_draw(void);
+/* ---- quads for dc_cheats.c, over the frame (game coordinates) ---------- */
+static pvr_ptr_t s_ovl_tex; static int s_ovl_w, s_ovl_h;
+void dc_gpu_pvr_ovl_upload(const uint16_t* argb4444, int w, int h)
+{
+    if (!s_ovl_tex) { s_ovl_tex = pvr_mem_malloc((size_t)w * (size_t)h * 2); s_ovl_w = w; s_ovl_h = h; }
+    if (!s_ovl_tex || w != s_ovl_w || h != s_ovl_h) return;
+    pvr_wait_render_done();
+    memcpy((void*)s_ovl_tex, argb4444, (size_t)w * (size_t)h * 2);
+}
+void dc_gpu_pvr_origin(int* ox, int* oy) { *ox = s_ox; *oy = s_oy; }
+void dc_gpu_pvr_ovl_quad(int textured, float x0, float y0, float x1, float y1,
+                         float u0, float v0, float u1, float v1, uint32_t argb)
+{
+    if (!s_scene || (textured && !s_ovl_tex)) return;
+    DcPrim p; memset(&p, 0, sizeof p);
+    p.n = 4; p.tex = textured; p.raw = 1;
+    s_filter = 0;
+    send_header_ex(&p, s_ovl_tex, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_NONTWIDDLED, s_ovl_w ? s_ovl_w : 8, s_ovl_h ? s_ovl_h : 8);
+    const float xs[2] = {(x0 - (float)s_ox) * s_sx, (x1 - (float)s_ox) * s_sx};
+    const float ys[2] = {(y0 - (float)s_oy) * s_sy, (y1 - (float)s_oy) * s_sy};
+    const float us[2] = {u0, u1}, vs[2] = {v0, v1};
+    const int cx[4] = {0, 1, 0, 1}, cy[4] = {0, 0, 1, 1};
+    pvr_vertex_t vx;
+    for (int k = 0; k < 4; k++) {
+        vx.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        vx.x = xs[cx[k]]; vx.y = ys[cy[k]]; vx.z = 1.0f;
+        vx.u = us[cx[k]]; vx.v = vs[cy[k]];
+        vx.argb = argb; vx.oargb = 0;
+        ta_put(&vx, sizeof vx);
+    }
+}
+
 static void scene_close(void)
 {
     if (!s_scene) return;
@@ -1181,6 +1214,7 @@ static void scene_close(void)
 #ifdef DC_PVR_SCENELOG
     { DcGpuDisplay d_; dc_gpu_display(&d_); char b[128]; snprintf(b, sizeof b, "[sc %u] fbk%d/%d v%d%d at %d,%d prims %u bg %d disp %d,%d %dx%d en%d rtt%d\n", s_frame, s_fbk, s_fbk_next, s_rtt_valid[0], s_rtt_valid[1], s_ox, s_oy, s_prims, s_bg, d_.x, d_.y, d_.w, d_.h, d_.enabled, s_rtt_split); dbgio_write_str(b); }
 #endif
+    dc_cheats_draw();
 #ifdef DC_PERFHUD
     hud_draw();
 #endif
@@ -1747,9 +1781,13 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
     if (xf) emit_clipped(vb, p->n, xf);
 }
 
+int dc_cheats_prim(const DcPrim* p, DcPrim* q);
+void dc_cheats_draw(void);
 int dc_gpu_hw_prim(const DcPrim* p)
 {
     if (!g_dc_pvr_on) return 0;
+    DcPrim cq;                  /* the title's cheats entry moves a few sprites */
+    if (dc_cheats_prim(p, &cq)) p = &cq;
 #ifdef DC_PRIMLOG
     /* window prims, kept in RAM (a ring of lines after a marker) for a RAM dump */
     if (s_frame % 30 == 0) {

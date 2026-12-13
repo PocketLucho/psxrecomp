@@ -141,13 +141,14 @@ static void ev_deliver(CPUState* cpu, uint32_t cls, uint32_t spec)
 /* BIOS pad buffers (InitPad/StartPad): filled at every VBlank, as the real
  * BIOS does, with a digital pad on each port. Byte 0: 0x00 = connected,
  * byte 1: 0x41 = digital pad, bytes 2-3: buttons, active low. */
+uint16_t dc_cheats_pad(uint16_t m);   /* dc_cheats.c: the title's cheats entry */
 static void pad_update(void)
 {
     if (!s_pad_on) return;
     for (int port = 0; port < 2; port++) {
         uint32_t b = s_pad_buf[port];
         if (!b || s_pad_siz[port] < 4) continue;
-        uint16_t keys = (uint16_t)~dc_host_pad_buttons(port);
+        uint16_t keys = (uint16_t)~(port == 0 ? dc_cheats_pad(dc_host_pad_buttons(port)) : dc_host_pad_buttons(port));
         if (port == 1) { dc_write8(b, 0xFF); continue; }   /* nothing in port 2 */
         dc_write8(b + 0, 0x00); dc_write8(b + 1, 0x41);
         dc_write8(b + 2, (uint8_t)keys); dc_write8(b + 3, (uint8_t)(keys >> 8));
