@@ -137,6 +137,16 @@ static TexEnt s_tex[NTEX];
    textures still to be drawn). Light frames keep the slots for a while. */
 static uint32_t s_starved = ~0u >> 1;
 #define STARVE_HOLD 240
+/* A frame that starves draws wrong (some texture is rewritten after being
+   drawn from), so a scene that starves again soon after the hold gets a
+   hold twice as long each time, up to a minute. */
+static uint32_t s_hold = STARVE_HOLD;
+static void starve(void)
+{
+    if (s_frame == s_starved) return;
+    s_hold = (uint32_t)(s_frame - s_starved) < s_hold + 600u ? (s_hold * 2 > 3600u ? 3600u : s_hold * 2) : STARVE_HOLD;
+    s_starved = s_frame;
+}
 /* Light frames render to a texture and start from the last picture
    (s_fbk, see scene_open_ex); the two extra targets they need are the
    memory of the first LEND_SLOTS texture slots, lent while they last. */
@@ -218,7 +228,7 @@ void dc_convstat_dump(void)
     char b[96];
     { extern int dc_pvr_pagestat(int*, int*, int*); int np, live, sm; int nt = dc_pvr_pagestat(&np, &live, &sm);
       snprintf(b, sizeof b, "[pages] slots %d pages %d live2 %d small %d\n", nt, np, live, sm); dbgio_write_str(b); }
-    snprintf(b, sizeof b, "[tile] hit %u stamp %u new %u full %u maxkeys64 %u maxkeys128 %u waits %u\n", g_tile_st[0], g_tile_st[1], g_tile_st[2], g_tile_st[4], g_tile_st[5], g_tile_st[6]); dbgio_write_str(b); memset(g_tile_st, 0, sizeof g_tile_st);
+    snprintf(b, sizeof b, "[tile] hit %u stamp %u new %u full %u maxkeys64 %u maxkeys128 %u waits %u inframe %u\n", g_tile_st[0], g_tile_st[1], g_tile_st[2], g_tile_st[3], g_tile_st[4], g_tile_st[5], g_tile_st[6], g_tile_st[7]); dbgio_write_str(b); memset(g_tile_st, 0, sizeof g_tile_st);
     snprintf(b, sizeof b, "[cvh] band same %u diff %u  starved light %u heavy %u\n", s_cvh[0], s_cvh[1], s_cvh[2], s_cvh[3]); dbgio_write_str(b); memset(s_cvh, 0, sizeof s_cvh);
     for (int i = 0; i < 32; i++) if (s_cv[i].calls) {
         snprintf(b, sizeof b, "[cv] d%u tp=%u,%u win=%ux%u texels %u calls %u\n", s_cv[i].k >> 28, (s_cv[i].k >> 18) & 1023, (s_cv[i].k >> 9) & 511, (s_cv[i].k & 511) ? 0 : 0, 0u, s_cv[i].n, s_cv[i].calls);
@@ -377,6 +387,9 @@ static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t
 static uint32_t s_render_waited;
 static void before_rewrite(uint32_t used)
 {
+#ifdef DC_CONVSTAT
+    if (used == s_frame) { extern unsigned g_tile_st[8]; g_tile_st[7]++; }
+#endif
     if (used + 1 == s_frame && s_render_waited != s_frame) {
 #ifdef DC_CONVSTAT
         { extern unsigned g_tile_st[8]; g_tile_st[6]++; }
@@ -400,6 +413,24 @@ static uint32_t clut_id(const DcPrim* p)
     ClutMemo* m = &s_clm[(key ^ key >> 6) & (NCLM - 1)];
     if (m->key != key || m->stamp != st) { m->key = key; m->stamp = st; m->hash = clut_hash(p); }
     return m->hash;
+}
+
+/* Texture entries given up because VRAM changed under a texture already
+   drawn from in this frame (DC_CONVSTAT counts them). */
+static inline void retired(void)
+{
+#ifdef DC_CONVSTAT
+    extern unsigned g_tile_st[8]; g_tile_st[4]++;
+#endif
+}
+static uint32_t clut_hash(const DcPrim* p);
+/* A full-page entry whose CLUT or rows b0..b1 changed since converted. */
+static int banded_dirty(const TexEnt* e, const DcPrim* p, int depth, int tw, uint32_t cs, int b0, int b1)
+{
+    if (depth < 2 && cs != e->cst && clut_hash(p) != e->chash) return 1;
+    for (int b = b0; b <= b1; b++)
+        if (stamp_of((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16) != e->bst[b]) return 1;
+    return 0;
 }
 
 /* Side of the tile the last texture_for() gave (0: the primitive's own
@@ -479,6 +510,16 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
         TexEnt* e = &s_tex[i];
         if (e->key == key && e->win == win && banded) {
             const uint32_t was = e->used;
+            if (was == s_frame && banded_dirty(e, p, depth, tw, cs, b0, b1)) {
+                /* changed in VRAM after prims of this frame drew from it:
+                   the PowerVR draws the whole frame at the end, so they
+                   would all show the new texels (an effect drawing a
+                   picture in strips, each refreshed in turn, showed one
+                   strip repeated). The new contents go elsewhere. */
+                e->key = ~0u;
+                retired();
+                continue;
+            }
             e->used = s_frame;
             if (depth < 2 && cs != e->cst) {
                 e->cst = cs;
@@ -511,8 +552,9 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
             return e->tex;
         }
         if (e->key == key && e->win == win) {
-            e->used = s_frame;
+            if (e->stamp != st && e->used == s_frame) { e->key = ~0u; retired(); continue; }   /* as above */
             if (e->stamp == st) {
+                e->used = s_frame;
                 /* cells not drawn from before: safe to add while in use */
                 for (int b = b0; b <= b1; b++) {
                     uint32_t miss = cols & ~(uint32_t)e->cells[b];
@@ -532,7 +574,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
            may still be drawing that one) */
         if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_tex[victim].used)) victim = i;
     }
-    if (victim < 0 && s_fbk) s_starved = s_frame;   /* the lent slots are missed */
+    if (victim < 0 && s_fbk) starve();   /* the lent slots are missed */
 #ifdef DC_CONVSTAT
     if (victim < 0) s_cvh[s_fbk ? 2 : 3]++;
 #endif
@@ -644,6 +686,7 @@ static pvr_ptr_t page4_for(const DcPrim* p)
         PageEnt* e = &pages[i];
         if (e->key == key) {
             if (e->stamp == st) { e->used = s_frame; return e->tex; }
+            if (e->used == s_frame) { e->key = ~0u; retired(); continue; }   /* drawn from in this frame: elsewhere */
             if (!eight) {
                 /* 4-bit page (one 64-wide block column): redo only the
                    16-row bands written since, in place */
@@ -1129,7 +1172,7 @@ static void scene_close(void)
     /* the next frame: light ones render to a texture (decided now, so that
        its first prim or fill already knows whether it clears) */
     { int light = s_prims <= SHADOW_MAX && !s_dark && !s_rtt_want && !s_soft_frames &&
-                  (uint32_t)(s_frame - s_starved) > STARVE_HOLD;
+                  (uint32_t)(s_frame - s_starved) > s_hold;
       s_fbk_next = light; }
 #ifdef DC_SHLOG
     if (s_frame % 8 == 0) { char b[128]; snprintf(b, sizeof b, "[sh %u] dark=%d prims=%u cl=%u sh=%d tex=%u flat=%u big=%u semi=%u d15=%u\n", s_frame, s_dark, s_prims, s_shl_cl, s_shadow, s_shl[0], s_shl[1], s_shl[2], s_shl[3], s_shl[4]); dbgio_write_str(b); }
