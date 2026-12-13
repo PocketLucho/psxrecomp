@@ -424,6 +424,14 @@ static inline void retired(void)
 #endif
 }
 static uint32_t clut_hash(const DcPrim* p);
+/* A slot neither this frame nor the last one drew from: a texture the
+   previous frame used goes there instead of being rewritten in place, which
+   would first wait for the PowerVR to finish that frame. */
+static int have_free_slot(void)
+{
+    for (int i = s_tex0; i < s_ntex; i++) if (s_frame - s_tex[i].used >= 2) return 1;
+    return 0;
+}
 /* A full-page entry whose CLUT or rows b0..b1 changed since converted. */
 static int banded_dirty(const TexEnt* e, const DcPrim* p, int depth, int tw, uint32_t cs, int b0, int b1)
 {
@@ -510,7 +518,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
         TexEnt* e = &s_tex[i];
         if (e->key == key && e->win == win && banded) {
             const uint32_t was = e->used;
-            if (was == s_frame && banded_dirty(e, p, depth, tw, cs, b0, b1)) {
+            if (was + 1u >= s_frame && banded_dirty(e, p, depth, tw, cs, b0, b1) && (was == s_frame || have_free_slot())) {
                 /* changed in VRAM after prims of this frame drew from it:
                    the PowerVR draws the whole frame at the end, so they
                    would all show the new texels (an effect drawing a
@@ -552,7 +560,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
             return e->tex;
         }
         if (e->key == key && e->win == win) {
-            if (e->stamp != st && e->used == s_frame) { e->key = ~0u; retired(); continue; }   /* as above */
+            if (e->stamp != st && (e->used == s_frame || (e->used + 1u == s_frame && have_free_slot()))) { e->key = ~0u; retired(); continue; }   /* as above */
             if (e->stamp == st) {
                 e->used = s_frame;
                 /* cells not drawn from before: safe to add while in use */
