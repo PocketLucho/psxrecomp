@@ -32,8 +32,26 @@
 #include <string.h>
 #include <stdio.h>
 
-/* Vertices and headers for the tile accelerator are gathered here and sent
-   in one store-queue copy, not one locked copy per 32 bytes. */
+/* Vertices and headers go straight to the tile accelerator through the
+   store queues (KOS direct rendering, as the Silent Hill port does): the
+   open list holds the store queue mapping, so nothing is gathered in RAM
+   and copied again. -DDC_PVR_NO_DR gathers them in a buffer sent with one
+   store-queue copy, as before. */
+#ifndef DC_PVR_NO_DR
+#define TA_BUF 0
+static int s_ta_n;                  /* unused: kept for the gathered build */
+static inline void ta_flush(void) {}
+static inline void ta_put(const void* d, size_t n)
+{
+    const uint32_t* s = (const uint32_t*)d;
+    for (; n >= 32; n -= 32, s += 8) {
+        uint32_t* t = (uint32_t*)pvr_dr_target();
+        t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
+        t[4] = s[4]; t[5] = s[5]; t[6] = s[6]; t[7] = s[7];
+        pvr_dr_commit(t);
+    }
+}
+#else
 #define TA_BUF 2048
 static uint8_t s_ta[TA_BUF] __attribute__((aligned(32)));
 static int s_ta_n;
@@ -46,6 +64,7 @@ static inline void ta_put(const void* d, size_t n)
     if (s_ta_n + (int)n > TA_BUF) ta_flush();
     memcpy(s_ta + s_ta_n, d, n); s_ta_n += (int)n;
 }
+#endif
 
 int g_dc_pvr_on;                    /* set once dc_gpu_pvr_init() ran */
 static int s_scene;                 /* a scene and the TR list are open */
@@ -1671,8 +1690,7 @@ static void emit_clipped(const pvr_vertex_t* v, int n, const Xf* xf)
     n = clip_edge(b, n, a, 0, xf->cx1, 0); if (n < 3) return;
     n = clip_edge(a, n, b, 1, xf->cy0, 1); if (n < 3) return;
     n = clip_edge(b, n, a, 1, xf->cy1, 0); if (n < 3) return;
-    if (s_ta_n + n * 32 > TA_BUF) ta_flush();
-    pvr_vertex_t* o = (pvr_vertex_t*)(s_ta + s_ta_n);
+    pvr_vertex_t o[12] __attribute__((aligned(32)));
     int lo = 1, hi = n - 1, k = 0;
     o[k++] = a[0];
     while (lo <= hi) { o[k++] = a[lo++]; if (lo <= hi) o[k++] = a[hi--]; }
@@ -1680,7 +1698,7 @@ static void emit_clipped(const pvr_vertex_t* v, int n, const Xf* xf)
         o[i].flags = i == k - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         o[i].x += xf->dx; o[i].y += xf->dy;
     }
-    s_ta_n += k * 32;
+    ta_put(o, (size_t)k * 32);
 }
 
 /* Send a primitive: its header and vertices. rtt: it samples s_rtt, with
@@ -1794,8 +1812,10 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
         }
     }
     pvr_vertex_t vb[4];
+#ifdef DC_PVR_NO_DR
     if (!xf && s_ta_n + p->n * 32 > TA_BUF) ta_flush();
     pvr_vertex_t* o = xf ? vb : (pvr_vertex_t*)(s_ta + s_ta_n);
+#endif
     float su, sv, bu = 0, bv = 0;
     if (rtt) {
         su = s_sx * (1.0f / RTT_W); sv = s_sy * (1.0f / RTT_H);
@@ -1835,7 +1855,12 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
             if (dvdy < -0.01f) mv = 0.99f;
         }
     }
-    for (int k = 0; k < p->n; k++, o++) {
+    for (int k = 0; k < p->n; k++) {
+#ifdef DC_PVR_NO_DR
+        pvr_vertex_t* const o = xf ? &vb[k] : (pvr_vertex_t*)(s_ta + s_ta_n) + k;
+#else
+        pvr_vertex_t* const o = xf ? &vb[k] : (pvr_vertex_t*)pvr_dr_target();   /* written straight to the TA */
+#endif
         const DcPrimVtx* v = &p->v[k];
         o->flags = k == p->n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         o->x = ((float)v->x - fox) * s_sx;
@@ -1848,8 +1873,13 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
         o->v = tv * sv + bv;
         o->argb = colour(p, v, a);
         o->oargb = 0;
+#ifndef DC_PVR_NO_DR
+        if (!xf) pvr_dr_commit(o);
+#endif
     }
+#ifdef DC_PVR_NO_DR
     if (!xf) s_ta_n += p->n * 32;
+#endif
     if (xf) emit_clipped(vb, p->n, xf);
 }
 
