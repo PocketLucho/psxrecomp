@@ -5,8 +5,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(DC_GUEST_RAM_MMU)
+/* Mapped through the SH-4 MMU (dc_mmu.c): 1 MB pages, and cache colours that
+   match the guest addresses. */
+uint8_t g_dc_ram[0x200000] __attribute__((aligned(0x100000)));
+/* The scratchpad gets a whole 4 KB page (Flycast ignores 1 KB TLB pages). */
+static uint8_t s_spad_page[4096] __attribute__((aligned(16384), used));
+extern uint8_t g_dc_scratch[1024] __attribute__((alias("s_spad_page")));
+#else
 uint8_t g_dc_ram[0x200000] __attribute__((aligned(32)));
 uint8_t g_dc_scratch[1024] __attribute__((aligned(32)));
+#endif
+__attribute__((weak)) void dc_mmu_init(void) {}
 volatile int g_irq_pending;
 DcStats g_dc_stats;
 
@@ -51,6 +61,7 @@ static uint8_t  s_cd_param[16], s_cd_nparam, s_cd_resp[16], s_cd_nresp, s_cd_rpo
 
 void dc_io_reset(void)
 {
+    dc_mmu_init();
     s_istat = s_imask = 0;
     memset(s_dma_madr, 0, sizeof s_dma_madr);
     memset(s_dma_bcr, 0, sizeof s_dma_bcr);
@@ -769,12 +780,19 @@ void dc_write8(uint32_t a, uint8_t v)
 }
 
 /* Slow paths called by DC_FAST/DC_STORE (dc_target.h). */
-uint32_t dc_lw_slow(uint32_t a) { return dc_read32(a); }
-uint32_t dc_lh_slow(uint32_t a) { return dc_read16(a); }
-uint32_t dc_lb_slow(uint32_t a) { return dc_read8(a); }
-void dc_sw_slow(uint32_t a, uint32_t v) { dc_write32(a, v); }
-void dc_sh_slow(uint32_t a, uint32_t v) { dc_write16(a, (uint16_t)v); }
-void dc_sb_slow(uint32_t a, uint32_t v) { dc_write8(a, (uint8_t)v); }
+#ifdef DC_SLOWCNT
+volatile uint32_t g_dc_slowcnt;
+uint32_t g_dc_slowh[1025];
+#define SLOWC() (g_dc_slowcnt++, g_dc_slowh[((a & 0x1FFFFFFFu) - 0x1F801000u) < 0x1000u ? ((a & 0xFFFu) >> 2) : 1024]++)
+#else
+#define SLOWC() ((void)0)
+#endif
+uint32_t dc_lw_slow(uint32_t a) { SLOWC(); return dc_read32(a); }
+uint32_t dc_lh_slow(uint32_t a) { SLOWC(); return dc_read16(a); }
+uint32_t dc_lb_slow(uint32_t a) { SLOWC(); return dc_read8(a); }
+void dc_sw_slow(uint32_t a, uint32_t v) { SLOWC(); dc_write32(a, v); }
+void dc_sh_slow(uint32_t a, uint32_t v) { SLOWC(); dc_write16(a, (uint16_t)v); }
+void dc_sb_slow(uint32_t a, uint32_t v) { SLOWC(); dc_write8(a, (uint8_t)v); }
 
 /* Generic word read used by a few generated helpers (unaligned access paths). */
 uint32_t psx_read_word(uint32_t a) { return dc_read32(a); }

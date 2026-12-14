@@ -1372,6 +1372,12 @@ void dc_gpu_pvr_movie_frame(const uint8_t* yp, const uint8_t* cbp, const uint8_t
     }
     if (w > 512) w = 512;
     if (h > 256) h = 256;
+    /* The movie can start while the game is half way through a frame (the
+       CD command that starts it may come from an interrupt callback): end
+       that scene first. Opening a new one on top of an unfinished list left
+       the PowerVR's TA waiting for a list end forever (no picture again until
+       a reset). */
+    scene_close();
     pvr_wait_render_done();             /* the last frame may still be drawn from it */
     static uint16_t line[2][512] __attribute__((aligned(32)));
     const uint8_t* cl = s_yuv_clip + 384;

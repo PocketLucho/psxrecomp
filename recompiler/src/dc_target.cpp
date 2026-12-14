@@ -382,6 +382,13 @@ std::string dc_target_rewrite_tu(const std::string& tu, const std::string& after
     replace_all(s, "cpu->write_word(", "DC_SW(");
     replace_all(s, "cpu->write_half(", "DC_SH(");
     replace_all(s, "cpu->write_byte(", "DC_SB(");
+    // $sp-based stores get their own macros (DC_S*_SP in dc_target.h), so stack
+    // accesses can be measured or given their own path.
+    for (const char* sz : {"W", "H", "B"}) {
+        for (const char* tail : {" ", ",", ")"}) {
+            replace_all(s, std::string("DC_S") + sz + "(r29" + tail, std::string("DC_S") + sz + "_SP(r29" + tail);
+        }
+    }
     drop_store_pc(s);
 
     std::string out;

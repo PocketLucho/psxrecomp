@@ -13,6 +13,9 @@
  * GD-ROM (track 1), so on a GDI it only sees the small track-1 filesystem.
  */
 #include "dc_runtime.h"
+#ifdef DC_SPCHK
+volatile uint32_t g_dc_spbad, g_dc_spbad_a, g_dc_spgood;
+#endif
 #include "dc_overlay.h"
 #include "dc_gpu.h"
 #include <kos.h>
@@ -600,6 +603,21 @@ static void hud_update(const DcGpuDisplay* d)
     snprintf(g_dc_hud_text[1], sizeof g_dc_hud_text[1], "J%2u E%2u G%2u P%2u S%2u C%2u M%2u I%2u",
              P_(DC_PH_GAME), P_(DC_PH_WAIT), P_(DC_PH_GPU), P_(DC_PH_PVR), P_(DC_PH_SPU), P_(DC_PH_CD), P_(DC_PH_MDEC), P_(DC_PH_IRQ));
 #undef P_
+#ifdef DC_SLOWCNT
+    { extern volatile uint32_t g_dc_slowcnt; static uint32_t c0; uint32_t c = g_dc_slowcnt;
+      extern uint32_t g_dc_slowh[1025]; unsigned top[3] = {0, 0, 0}, tc[3] = {0, 0, 0};
+      for (unsigned i = 0; i < 1025; i++) { unsigned v = g_dc_slowh[i]; g_dc_slowh[i] = 0;
+        for (int k = 0; k < 3; k++) if (v > tc[k]) { for (int j = 2; j > k; j--) { tc[j] = tc[j-1]; top[j] = top[j-1]; } tc[k] = v; top[k] = i; break; } }
+      snprintf(g_dc_hud_text[1], sizeof g_dc_hud_text[1], "%u %X:%u %X:%u %X:%u", (unsigned)(c - c0), top[0]*4, tc[0], top[1]*4, tc[1], top[2]*4, tc[2]); c0 = c;
+#ifdef DC_LOG
+      { char b[80]; snprintf(b, sizeof b, "[slow] %s\n", g_dc_hud_text[1]); dc_host_log(b); }
+#endif
+    }
+#endif
+#ifdef DC_SPCHK
+    { static uint32_t b0, g0; uint32_t b = g_dc_spbad, g = g_dc_spgood;
+      snprintf(g_dc_hud_text[0], sizeof g_dc_hud_text[0], "SPAD %u RAM %u", (unsigned)(b - b0), (unsigned)(g - g0)); b0 = b; g0 = g; }
+#endif
 #ifdef DC_LOG
     { static unsigned long long g0, d0, w0; char b[96];
       snprintf(b, sizeof b, "[sec] gte=%u disp=%u gp0=%u flips=%u\n", (unsigned)(g_dc_stats.gte_ops - g0), (unsigned)(g_dc_stats.dispatches - d0), (unsigned)(g_dc_stats.gp0_words - w0), flips);

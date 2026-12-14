@@ -162,6 +162,11 @@ void dc_run(CPUState* cpu, uint32_t addr, uint32_t stop_ra)
         g_dc_stats.dispatches++;
         g_dc_stats.last_addr = addr;
         s_ring[s_ring_pos++ & 15] = addr;
+#ifdef DC_RINGLOG
+        if ((g_dc_stats.dispatches & 0x3FFFF) == 0) { char b[200]; int n = snprintf(b, sizeof b, "[ring]");
+            for (int i = 0; i < 16 && n < 180; i++) n += snprintf(b + n, sizeof b - n, " %08X", (unsigned)s_ring[(s_ring_pos + i) & 15]);
+            snprintf(b + n, sizeof b - n, "\n"); dc_host_log(b); }
+#endif
         uint32_t p = dc_phys(addr);
         if (p == 0xA0u || p == 0xB0u || p == 0xC0u) {
             dc_bios_call(cpu, p);

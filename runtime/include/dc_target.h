@@ -34,18 +34,48 @@ int dc_irq_slow(CPUState* cpu, uint32_t pc);
 
 #define DC_P(a) ((a) & 0x1FFFFFFFu)
 
-#if defined(DC_GUEST_RAM_MMU)
-#define DC_FAST(T, a, slow) ((uint32_t)*(const T*)(g_dc_ram + ((a) & 0x1FFFFFu)))
-#define DC_STORE(T, a, v, slow) (*(T*)(g_dc_ram + ((a) & 0x1FFFFFu)) = (T)(v))
-#else
-#define DC_FAST(T, a, slow) ({ uint32_t _a = (a), _p = DC_P(_a); \
+#define DC_FAST_CHK(T, a, slow) ({ uint32_t _a = (a), _p = DC_P(_a); \
     __builtin_expect(_p < 0x00800000u, 1) ? (uint32_t)*(const T*)(g_dc_ram + (_p & 0x1FFFFFu)) : \
     ((_p - 0x1F800000u) < 0x400u ? (uint32_t)*(const T*)(g_dc_scratch + (_p & 0x3FFu)) : slow(_a)); })
-#define DC_STORE(T, a, v, slow) do { uint32_t _a = (a), _p = DC_P(_a); uint32_t _v = (v); \
+#define DC_STORE_CHK(T, a, v, slow) do { uint32_t _a = (a), _p = DC_P(_a); uint32_t _v = (v); \
     if (__builtin_expect(_p < 0x00800000u, 1)) *(T*)(g_dc_ram + (_p & 0x1FFFFFu)) = (T)_v; \
     else if ((_p - 0x1F800000u) < 0x400u) *(T*)(g_dc_scratch + (_p & 0x3FFu)) = (T)_v; \
     else slow(_a, _v); } while (0)
+#if defined(DC_GUEST_RAM_MMU)
+/* Guest address a is the P0 pointer a & 0x0FFFFFFF; the MMU maps RAM and the
+   scratchpad, and anything else traps into dc_mmu.c (see there). Compile generated code
+   with -fno-delete-null-pointer-checks (guest address 0 is host pointer 0).
+   Addresses known at compile time keep the checked path: no trap for I/O.
+   The pointer is volatile: an I/O register polled in a guest loop must be
+   read on every pass, not hoisted out of the loop. */
+#define DC_GPTR(T, a) ((volatile T*)(uintptr_t)((uint32_t)(a) & 0x0FFFFFFFu))
+#define DC_FAST(T, a, slow) (__builtin_constant_p(a) ? DC_FAST_CHK(T, a, slow) : (uint32_t)*DC_GPTR(T, a))
+#define DC_STORE(T, a, v, slow) do { if (__builtin_constant_p(a)) DC_STORE_CHK(T, a, v, slow); \
+    else *DC_GPTR(T, a) = (T)(v); } while (0)
+#else
+#define DC_FAST(T, a, slow) DC_FAST_CHK(T, a, slow)
+#define DC_STORE(T, a, v, slow) DC_STORE_CHK(T, a, v, slow)
 #endif
+
+/* Stack accesses (base register $sp = r29): the recompiler emits DC_S*_SP for
+   stores based on r29, and loads see it through the dependency mask
+   m == 1 << 29. Xenogears keeps its stacks in main RAM most of the time, but
+   some code runs with $sp in the scratchpad, so normally these are the same
+   as the plain accessors. DC_SPCHK builds count RAM and non-RAM stack
+   accesses (g_dc_spgood, g_dc_spbad) for measurements. */
+#if defined(DC_SPCHK)
+extern volatile uint32_t g_dc_spbad, g_dc_spbad_a, g_dc_spgood;
+#define DC_SPOK(a) ((DC_P(a) < 0x00800000u) ? (g_dc_spgood++, 1) : (g_dc_spbad++, g_dc_spbad_a = (a), 0))
+#define DC_SPLOAD(T, a, slow) (DC_SPOK(a), DC_FAST(T, a, slow))
+#define DC_SPSTORE(T, a, v, slow) do { (void)DC_SPOK(a); DC_STORE(T, a, v, slow); } while (0)
+#else
+#define DC_SPLOAD(T, a, slow) DC_FAST(T, a, slow)
+#define DC_SPSTORE(T, a, v, slow) DC_STORE(T, a, v, slow)
+#endif
+#define DC_SW_SP(a, v) DC_SPSTORE(uint32_t, a, v, dc_sw_slow)
+#define DC_SH_SP(a, v) DC_SPSTORE(uint16_t, a, v, dc_sh_slow)
+#define DC_SB_SP(a, v) DC_SPSTORE(uint8_t,  a, v, dc_sb_slow)
+#define DC_LD(T, a, m, slow) ((m) == 0x20000000u ? DC_SPLOAD(T, a, slow) : DC_FAST(T, a, slow))
 
 #define DC_SW(a, v) DC_STORE(uint32_t, a, v, dc_sw_slow)
 #define DC_SH(a, v) DC_STORE(uint16_t, a, v, dc_sh_slow)
@@ -62,11 +92,16 @@ int dc_irq_slow(CPUState* cpu, uint32_t pc);
 #define PGXP_MULDIV(...) ((void)0)
 #define PGXP_COP2(...) ((void)0)
 #define psx_store_cycle_barrier() ((void)0)
-#define debug_server_log_call_entry(x) ((void)0)
+/* Native versions of a few hot game functions (runtime/dc/dc_hle.c). The hook
+   is at the top of every generated function and folds away except for the
+   listed addresses; dc_hle_entry returns 1 when it did the call itself. */
+int dc_hle_entry(CPUState* cpu, uint32_t func);
+#define DC_HLE_FUNC(x) ((x) == 0x8004B54Cu)
+#define debug_server_log_call_entry(x) do { if (DC_HLE_FUNC(x) && dc_hle_entry(cpu, (x))) return; } while (0)
 #define gte_precision_store_word(...) ((void)0)
-#define psx_cyc_load_word(cpu, a, rt, m) DC_FAST(uint32_t, a, dc_lw_slow)
-#define psx_cyc_load_half(cpu, a, rt, m) ((uint16_t)DC_FAST(uint16_t, a, dc_lh_slow))
-#define psx_cyc_load_byte(cpu, a, rt, m) ((uint8_t)DC_FAST(uint8_t, a, dc_lb_slow))
+#define psx_cyc_load_word(cpu, a, rt, m) DC_LD(uint32_t, a, m, dc_lw_slow)
+#define psx_cyc_load_half(cpu, a, rt, m) ((uint16_t)DC_LD(uint16_t, a, m, dc_lh_slow))
+#define psx_cyc_load_byte(cpu, a, rt, m) ((uint8_t)DC_LD(uint8_t, a, m, dc_lb_slow))
 #define psx_check_interrupts_at(cpu, pc) (__builtin_expect(g_irq_pending, 0) ? dc_irq_slow(cpu, pc) : 0)
 #define psx_muldiv_stall(...) ((void)0)
 #define psx_muldiv_set(...) ((void)0)
