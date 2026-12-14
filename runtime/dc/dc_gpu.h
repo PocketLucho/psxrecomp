@@ -36,3 +36,6 @@ int  dc_gpu_hw_copy(int sx, int sy, int dx, int dy, int w, int h);
 
 /* VRAM write generations per 64x16 block, for texture caches. */
 extern uint32_t g_dc_vram_gen[32][16];
+/* Bumped with any of them: lookups made since the last change still hold. */
+extern uint32_t g_dc_vram_wgen;
+uint32_t dc_gpu_disp_key(void);

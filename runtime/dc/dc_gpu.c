@@ -16,6 +16,10 @@ void dc_host_log(const char* s);
 
 uint16_t g_dc_vram[1024 * 512];
 uint32_t g_dc_vram_gen[32][16];
+uint32_t g_dc_vram_wgen;
+#ifdef DC_PROFILE
+unsigned g_dc_soft_stat[4];     /* shadowed prims, other software prims, triangles, their box area */
+#endif
 
 __attribute__((weak)) int dc_gpu_hw_prim(const DcPrim* p) { (void)p; return 0; }
 __attribute__((weak)) void dc_gpu_hw_fill(int x, int y, int w, int h, uint16_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
@@ -31,6 +35,7 @@ static void vram_touch(int x, int y, int w, int h)
     if (w <= 0 || h <= 0) return;
     if (w > 1024) w = 1024;
     if (h > 512) h = 512;
+    g_dc_vram_wgen++;
     int bx0 = (x & 1023) >> 6, bx1 = ((x + w - 1) & 1023) >> 6;
     int by0 = (y & 511) >> 4, by1 = ((y + h - 1) & 511) >> 4;
     for (int by = by0;; by = (by + 1) & 31) {
@@ -236,6 +241,9 @@ static void triangle(const Shade* s, Vtx a, Vtx b, Vtx c)
     miny = miny < G.clip_y0 ? G.clip_y0 : miny; maxy = maxy > G.clip_y1 ? G.clip_y1 : maxy;
     if (minx > maxx || miny > maxy) return;
     vram_touch(minx, miny, maxx - minx + 1, maxy - miny + 1);
+#ifdef DC_PROFILE
+    g_dc_soft_stat[2]++; g_dc_soft_stat[3] += (unsigned)((maxx - minx + 1) * (maxy - miny + 1));
+#endif
 
     /* edge i: e(x,y) = (q1 - q0) x (p - q0) for edges bc, ca, ab; a pixel is
      * inside when e >= t (t = 1 on edges that are not top-left) */
@@ -294,10 +302,18 @@ static void triangle(const Shade* s, Vtx a, Vtx b, Vtx c)
 /* The texture window as an area of the page that repeats. */
 static void prim_tw(DcPrim* p)
 {
-    uint32_t mx = G.tw_mask_x & 31, my = G.tw_mask_y & 31;
-    p->tw_w = mx ? 8 << __builtin_ctz(mx) : 256; p->tw_u0 = (int)((G.tw_off_x & mx) * 8);
-    p->tw_h = my ? 8 << __builtin_ctz(my) : 256; p->tw_v0 = (int)((G.tw_off_y & my) * 8);
-    p->tw_mx = (int)mx; p->tw_my = (int)my; p->tw_ox = (int)(G.tw_off_x & 31); p->tw_oy = (int)(G.tw_off_y & 31);
+    /* worked out again only when the window changes (ctz is a library call) */
+    static uint32_t c_key = ~0u; static int c[8];
+    const uint32_t key = G.tw_mask_x | G.tw_mask_y << 5 | G.tw_off_x << 10 | G.tw_off_y << 15;
+    if (key != c_key) {
+        c_key = key;
+        uint32_t mx = G.tw_mask_x & 31, my = G.tw_mask_y & 31;
+        c[0] = mx ? 8 << __builtin_ctz(mx) : 256; c[1] = my ? 8 << __builtin_ctz(my) : 256;
+        c[2] = (int)((G.tw_off_x & mx) * 8); c[3] = (int)((G.tw_off_y & my) * 8);
+        c[4] = (int)mx; c[5] = (int)my; c[6] = (int)(G.tw_off_x & 31); c[7] = (int)(G.tw_off_y & 31);
+    }
+    p->tw_w = c[0]; p->tw_h = c[1]; p->tw_u0 = c[2]; p->tw_v0 = c[3];
+    p->tw_mx = c[4]; p->tw_my = c[5]; p->tw_ox = c[6]; p->tw_oy = c[7];
 }
 
 static void polygon(const uint32_t* w)
@@ -307,16 +323,18 @@ static void polygon(const uint32_t* w)
     Shade s = {0};
     s.tex = (op & 4) != 0; s.raw = (op & 1) != 0; s.semi = (op & 2) != 0; s.gouraud = (op & 0x10) != 0;
     shade_from_texpage(&s, G.texpage);
-    Vtx v[4];
-    int i = 0;
+    /* the vertices go straight into the host primitive (same layout) */
+    _Static_assert(sizeof(Vtx) == sizeof(DcPrimVtx), "same vertex layout");
+    DcPrim p;
+    Vtx* v = (Vtx*)p.v;
+    int i = 1;
     uint32_t col = w[0] & 0xFFFFFF;
+    const int ox = G.off_x, oy = G.off_y;
     for (int k = 0; k < n; k++) {
-        if (s.gouraud && k) col = w[i] & 0xFFFFFF;
-        if (s.gouraud && k) i++;
-        else if (!k) i = 1;
+        if (s.gouraud && k) col = w[i++] & 0xFFFFFF;
         uint32_t xy = w[i++];
-        v[k].x = sext11(xy) + G.off_x;
-        v[k].y = sext11(xy >> 16) + G.off_y;
+        v[k].x = sext11(xy) + ox;
+        v[k].y = sext11(xy >> 16) + oy;
         v[k].r = col & 0xFF; v[k].g = (col >> 8) & 0xFF; v[k].b = (col >> 16) & 0xFF;
         if (s.raw && s.tex) v[k].r = v[k].g = v[k].b = 128;
         if (s.tex) {
@@ -331,17 +349,16 @@ static void polygon(const uint32_t* w)
         } else v[k].u = v[k].v = 0;
     }
     if (!s.tex) s.semi_mode = (G.texpage >> 5) & 3;
-    {
-        DcPrim p;
-        p.n = n; p.tex = s.tex; p.raw = s.raw; p.semi = s.semi; p.semi_mode = (int)s.semi_mode;
-        p.gouraud = s.gouraud; p.depth = (int)s.depth;
-        p.tp_x = s.tp_x; p.tp_y = s.tp_y; p.clut_x = s.clut_x; p.clut_y = s.clut_y;
-        p.clip_x0 = G.clip_x0; p.clip_y0 = G.clip_y0; p.clip_x1 = G.clip_x1; p.clip_y1 = G.clip_y1;
-        prim_tw(&p);
-        _Static_assert(sizeof(Vtx) == sizeof(DcPrimVtx), "same vertex layout");
-        memcpy(p.v, v, (size_t)n * sizeof(Vtx));
-        if (dc_gpu_hw_prim(&p) == 1) return;    /* 2: drawn, keep VRAM up to date too */
-    }
+    p.n = n; p.tex = s.tex; p.raw = s.raw; p.semi = s.semi; p.semi_mode = (int)s.semi_mode;
+    p.gouraud = s.gouraud; p.depth = (int)s.depth;
+    p.tp_x = s.tp_x; p.tp_y = s.tp_y; p.clut_x = s.clut_x; p.clut_y = s.clut_y;
+    p.clip_x0 = G.clip_x0; p.clip_y0 = G.clip_y0; p.clip_x1 = G.clip_x1; p.clip_y1 = G.clip_y1;
+    prim_tw(&p);
+    const int hw = dc_gpu_hw_prim(&p);
+    if (hw == 1) return;                    /* 2: drawn, keep VRAM up to date too */
+#ifdef DC_PROFILE
+    g_dc_soft_stat[hw == 2 ? 0 : 1]++;
+#endif
     triangle(&s, v[0], v[1], v[2]);
     if (quad) triangle(&s, v[1], v[2], v[3]);
 }
@@ -621,6 +638,24 @@ uint32_t dc_gpu_load_words(const uint8_t* src, uint32_t n)
     return done;
 }
 
+/* The words of one GPU DMA list node, straight from RAM: whole packets are
+ * run in place instead of being queued a word at a time. Stops at a
+ * polyline, at a packet cut by the node's end and once an image upload
+ * starts. Returns the words taken; the caller sends the rest through
+ * dc_gpu_gp0. */
+uint32_t dc_gpu_packets(const uint32_t* w, uint32_t n)
+{
+    uint32_t done = 0;
+    while (done < n && !G.load_active && G.ncmd == 0) {
+        const int len = packet_len(w[done]);
+        if (len < 0 || done + (uint32_t)len > n) break;
+        execute(w + done, len);
+        done += (uint32_t)len;
+    }
+    g_dc_stats.gp0_words += done;
+    return done;
+}
+
 void dc_gpu_gp0(uint32_t w)
 {
     g_dc_stats.gp0_words++;
@@ -733,5 +768,8 @@ void dc_gpu_display(DcGpuDisplay* d)
     if (d->h == 480) vh *= 2;
     d->vis_h = (G.disp_y2 > G.disp_y1 && vh < d->h) ? vh : d->h;
 }
+
+/* What dc_gpu_display's size, depth and on/off come from. */
+uint32_t dc_gpu_disp_key(void) { return G.disp_mode | (uint32_t)G.display_off << 8; }
 
 void dc_gpu_reset(void) { dc_gpu_gp1(0); }

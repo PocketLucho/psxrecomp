@@ -264,14 +264,18 @@ static void convert(const DcPrim* p, int y0, int y1, int x0, int x1)
     }
     const int ww = win_w(p), wh = win_h(p);
     if (ww < 256 || wh < 256) {         /* texture window: just that area */
+        /* one loop per depth: the test per texel was a good part of it */
         uint16_t* o = s_conv;
+        const int u0 = p->tw_u0, u1 = p->tw_u0 + ww;
+        const uint32_t tx = p->tp_x;
         for (int v = 0; v < wh; v++) {
             const uint16_t* row = &g_dc_vram[((p->tp_y + (uint32_t)(p->tw_v0 + v)) & 511) << 10];
-            for (int u = p->tw_u0; u < p->tw_u0 + ww; u++) {
-                if (depth == 0) *o++ = s_clut[(row[(p->tp_x + (uint32_t)(u >> 2)) & 1023] >> ((u & 3) * 4)) & 15];
-                else if (depth == 1) *o++ = s_clut[(row[(p->tp_x + (uint32_t)(u >> 1)) & 1023] >> ((u & 1) * 8)) & 255];
-                else *o++ = to1555(row[(p->tp_x + (uint32_t)u) & 1023]);
-            }
+            if (depth == 0)
+                for (int u = u0; u < u1; u++) *o++ = s_clut[(row[(tx + (uint32_t)(u >> 2)) & 1023] >> ((u & 3) * 4)) & 15];
+            else if (depth == 1)
+                for (int u = u0; u < u1; u++) *o++ = s_clut[(row[(tx + (uint32_t)(u >> 1)) & 1023] >> ((u & 1) * 8)) & 255];
+            else
+                for (int u = u0; u < u1; u++) *o++ = to1555(row[(tx + (uint32_t)u) & 1023]);
         }
         return;
     }
@@ -655,11 +659,30 @@ static void clut_count(int eight, uint32_t key)
     if (s_cl_n[eight] < 64) s_cl_seen[eight][s_cl_n[eight]++] = key;
 }
 #endif
+/* Lookups remembered while VRAM is unchanged (g_dc_vram_wgen): stamps
+   are then the same, so the slot found last time is still the answer.
+   Most primitives in a row use the same page and CLUT; the searches
+   below were ~7% of a heavy 3D scene. wgen is stored + 1, 0 = empty. */
+typedef struct { uint32_t key, wgen; int idx; } LookMemo;
+static LookMemo s_bmemo[256], s_pmemo[64];
+static int bank_for_(const DcPrim* p, uint32_t key);
 static int bank_for(const DcPrim* p)
+{
+    const int eight = p->depth == 1;
+    uint32_t key = (p->clut_x >> 4) << 9 | (p->clut_y & 511) | (uint32_t)s_clmask << 20 | (uint32_t)eight << 22;
+    LookMemo* m = &s_bmemo[(key ^ key >> 8 ^ key >> 16) & 255];
+    if (m->wgen == g_dc_vram_wgen + 1 && m->key == key) {
+        BankEnt* b = eight ? &s_bank8[m->idx] : &s_bank[m->idx];
+        if (b->key == key) { b->used = s_frame; return eight ? m->idx + BANK8_FIRST : m->idx; }
+    }
+    int r = bank_for_(p, key);
+    if (r >= 0) { m->key = key; m->wgen = g_dc_vram_wgen + 1; m->idx = eight ? r - BANK8_FIRST : r; }
+    return r;
+}
+static int bank_for_(const DcPrim* p, uint32_t key)
 {
     const int eight = p->depth == 1, nb = eight ? NBANK8 : NBANK4, nc = eight ? 256 : 16;
     BankEnt* banks = eight ? s_bank8 : s_bank;
-    uint32_t key = (p->clut_x >> 4) << 9 | (p->clut_y & 511) | (uint32_t)s_clmask << 20;
     uint32_t st = stamp_of((int)p->clut_x, nc, (int)p->clut_y, 1);
 #ifdef DC_PVR_TEXSTAT
     clut_count(eight, key);
@@ -682,18 +705,30 @@ static int bank_for(const DcPrim* p)
     return victim;
 }
 
+static pvr_ptr_t page4_for_(const DcPrim* p, uint32_t key, int* slot);
 static pvr_ptr_t page4_for(const DcPrim* p)
+{
+    const int eight = p->depth == 1;
+    uint32_t key = (p->tp_x >> 6) << 1 | (p->tp_y >> 8);
+    LookMemo* m = &s_pmemo[(key + (uint32_t)eight * 32) & 63];
+    PageEnt* pages = eight ? s_page8 : s_page;
+    if (m->wgen == g_dc_vram_wgen + 1 && pages[m->idx].key == key) { pages[m->idx].used = s_frame; return pages[m->idx].tex; }
+    int slot = -1;
+    pvr_ptr_t t = page4_for_(p, key, &slot);
+    if (t && slot >= 0) { m->wgen = g_dc_vram_wgen + 1; m->idx = slot; }
+    return t;
+}
+static pvr_ptr_t page4_for_(const DcPrim* p, uint32_t key, int* slot)
 {
     const int eight = p->depth == 1, np = eight ? s_npage8 : s_npage;
     PageEnt* pages = eight ? s_page8 : s_page;
-    uint32_t key = (p->tp_x >> 6) << 1 | (p->tp_y >> 8);
     uint32_t st = stamp_of((int)p->tp_x, eight ? 128 : 64, (int)p->tp_y, 256);
     int victim = -1;
     const int bx = (int)((p->tp_x & 1023) >> 6), by0 = (int)((p->tp_y & 511) >> 4);
     for (int i = 0; i < np; i++) {
         PageEnt* e = &pages[i];
         if (e->key == key) {
-            if (e->stamp == st) { e->used = s_frame; return e->tex; }
+            if (e->stamp == st) { e->used = s_frame; *slot = i; return e->tex; }
             if (e->used == s_frame) { e->key = ~0u; retired(); continue; }   /* drawn from in this frame: elsewhere */
             if (!eight) {
                 /* 4-bit page (one 64-wide block column): redo only the
@@ -720,7 +755,7 @@ static pvr_ptr_t page4_for(const DcPrim* p)
                     s_pstat[2]++;
 #endif
                 }
-                e->stamp = st; e->used = s_frame;
+                e->stamp = st; e->used = s_frame; *slot = i;
                 return e->tex;
             }
             if (s_frame - e->used >= 2) { victim = i; break; }
@@ -746,7 +781,7 @@ static pvr_ptr_t page4_for(const DcPrim* p)
         uint32_t* d = (uint32_t*)e->tex;
         const uint32_t* src = (const uint32_t*)s_conv;
         for (int i = 0; i < 256 * 256 / 4; i += 4) { d[i] = src[i]; d[i + 1] = src[i + 1]; d[i + 2] = src[i + 2]; d[i + 3] = src[i + 3]; }
-        e->key = key; e->stamp = st; e->used = s_frame;
+        e->key = key; e->stamp = st; e->used = s_frame; *slot = victim;
 #ifdef DC_PVR_TEXSTAT
         s_pstat[0]++;
 #endif
@@ -771,7 +806,7 @@ static pvr_ptr_t page4_for(const DcPrim* p)
     uint32_t* d = (uint32_t*)e->tex;
     const uint32_t* src = (const uint32_t*)s_conv;
     for (int i = 0; i < 256 * 256 / 8; i += 4) { d[i] = src[i]; d[i + 1] = src[i + 1]; d[i + 2] = src[i + 2]; d[i + 3] = src[i + 3]; }
-    e->key = key; e->stamp = st; e->used = s_frame;
+    e->key = key; e->stamp = st; e->used = s_frame; *slot = victim;
 #ifdef DC_PVR_TEXSTAT
     s_pstat[0]++;
 #endif
@@ -1011,6 +1046,7 @@ static void rtt_readback(void)
     mark_blocks(s_ox, s_oy, w, h, 0);
     int bx0 = (s_ox & 1023) >> 6, bx1 = ((s_ox + w - 1) & 1023) >> 6;
     int by0 = (s_oy & 511) >> 4, by1 = ((s_oy + h - 1) & 511) >> 4;
+    g_dc_vram_wgen++;
     for (int by = by0;; by = (by + 1) & 31) {
         for (int bx = bx0;; bx = (bx + 1) & 15) { g_dc_vram_gen[by][bx]++; if (bx == bx1) break; }
         if (by == by1) break;
@@ -1453,7 +1489,18 @@ static void dc_gpu_pvr_vblank_(void)
 }
 
 /* Is this drawing area the frame buffer being built? */
+static int frame_area_(int x0, int y0, int x1, int y1);
 static int frame_area(int x0, int y0, int x1, int y1)
+{
+    /* asked several times for each primitive, with the same drawing area */
+    static uint32_t c_key = ~0u; static int c_x0, c_y0, c_x1, c_y1, c_r;
+    const uint32_t k = dc_gpu_disp_key();
+    if (k != c_key || x0 != c_x0 || y0 != c_y0 || x1 != c_x1 || y1 != c_y1) {
+        c_key = k; c_x0 = x0; c_y0 = y0; c_x1 = x1; c_y1 = y1; c_r = frame_area_(x0, y0, x1, y1);
+    }
+    return c_r;
+}
+static int frame_area_(int x0, int y0, int x1, int y1)
 {
     DcGpuDisplay d; dc_gpu_display(&d);
     if (!d.enabled || d.depth24) return 0;
@@ -1472,12 +1519,23 @@ static void send_header(const DcPrim* p, pvr_ptr_t tex)
     if (p->depth != 3) { tw = win_w(p); th = win_h(p); }
     send_header_ex(p, tex, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, tw, th);
 }
+#define NHDR 64
+typedef struct { pvr_poly_hdr_t h; pvr_ptr_t tex; uint32_t fmt, fl, valid; } HdrEnt;
+static HdrEnt s_hdrc[NHDR] __attribute__((aligned(32)));
 static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw, int th)
 {
-    uint32_t key = (uint32_t)(uintptr_t)tex ^ (uint32_t)(p->tex << 1 | p->semi << 2 | (p->semi_mode & 3) << 3 | (p->semi_mode & 4) << 13 | p->gouraud << 5 | s_filter << 14) ^
-                   (uint32_t)(__builtin_ctz(tw) << 6 | __builtin_ctz(th) << 10) ^ (fmt >> 16) * 0x9E37u;
-    if (key == s_hdr_key) return;
+    /* Compiled headers are kept by their exact inputs: building one with
+       KOS (context, compile) was ~2% of a 3D scene. The last one sent is
+       not sent again. */
+    const uint32_t fl = (uint32_t)(p->tex != 0) | (uint32_t)(p->semi != 0) << 1 | (uint32_t)(p->semi_mode & 7) << 2 |
+                        (uint32_t)(p->gouraud != 0) << 5 | (uint32_t)(s_filter != 0) << 6 |
+                        (uint32_t)(tw & 2047) << 8 | (uint32_t)(th & 2047) << 20;   /* sizes up to 1024 */
+    const uint32_t key = (uint32_t)(uintptr_t)tex ^ fl * 0x9E3779B1u ^ fmt * 0x85EBCA6Bu;
+    HdrEnt* he = &s_hdrc[(key ^ key >> 11 ^ key >> 23) & (NHDR - 1)];
+    const int same = he->valid && he->tex == tex && he->fmt == fmt && he->fl == fl;
+    if (same && key == s_hdr_key) return;     /* same key, same slot: this tuple was the last sent */
     s_hdr_key = key;
+    if (same) { ta_put(&he->h, sizeof he->h); return; }
     pvr_poly_cxt_t c;
     if (p->tex) {
         pvr_poly_cxt_txr(&c, PVR_LIST_TR_POLY, fmt, tw, th, tex, s_filter ? PVR_FILTER_BILINEAR : PVR_FILTER_NONE);
@@ -1499,9 +1557,9 @@ static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw,
         default: break;
         }
     }
-    pvr_poly_hdr_t h;
-    pvr_poly_compile(&h, &c);
-    ta_put(&h, sizeof h);
+    pvr_poly_compile(&he->h, &c);
+    he->valid = 1; he->tex = tex; he->fmt = fmt; he->fl = fl;
+    ta_put(&he->h, sizeof he->h);
 }
 
 static inline uint32_t colour(const DcPrim* p, const DcPrimVtx* v, uint32_t a)
@@ -2041,6 +2099,7 @@ static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, i
     mark_blocks(dx, dy, w, h, 0);
     int bx0 = (dx & 1023) >> 6, bx1 = ((dx + w - 1) & 1023) >> 6;
     int by0 = (dy & 511) >> 4, by1 = ((dy + h - 1) & 511) >> 4;
+    g_dc_vram_wgen++;
     for (int by = by0;; by = (by + 1) & 31) {
         for (int bx = bx0;; bx = (bx + 1) & 15) { g_dc_vram_gen[by][bx]++; if (bx == bx1) break; }
         if (by == by1) break;

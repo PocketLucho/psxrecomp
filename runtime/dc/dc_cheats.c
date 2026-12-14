@@ -314,6 +314,9 @@ uint16_t dc_cheats_pad(uint16_t m)
         return s_inject < 6 && s_inject >= 2 ? B_CROSS : 0;
     }
     if (!s_title) return m;
+#ifdef DC_TEST_NUEVO
+    wr8(g + 0x336, 2);                  /* emulator test runs: the title always starts a new game */
+#endif
     uint16_t out = m;
     if (s_menu) {
         out = 0;

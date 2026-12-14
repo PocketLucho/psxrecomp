@@ -165,6 +165,7 @@ static void dma_finish(int ch)
 
 uint32_t dc_cd_fifo_read(uint8_t* dst, uint32_t n);
 uint32_t dc_gpu_load_words(const uint8_t* src, uint32_t n);
+uint32_t dc_gpu_packets(const uint32_t* w, uint32_t n);
 
 static void dma_start_(int ch);
 static void dma_start(int ch)
@@ -206,7 +207,10 @@ static void dma_start_(int ch)
         uint32_t a = madr, guard = 0;
         while (guard++ < 0x40000u) {
             uint32_t hdr; memcpy(&hdr, g_dc_ram + (a & 0x1FFFFCu), 4);
-            for (uint32_t i = 1; i <= (hdr >> 24); i++) {
+            const uint32_t cnt = hdr >> 24, pa = (a + 4) & 0x1FFFFCu;
+            uint32_t i = 1;
+            if (cnt && pa + cnt * 4u <= 0x200000u) i += dc_gpu_packets((const uint32_t*)(void*)(g_dc_ram + pa), cnt);
+            for (; i <= cnt; i++) {
                 uint32_t w; memcpy(&w, g_dc_ram + ((a + 4 * i) & 0x1FFFFCu), 4);
                 dc_gpu_gp0(w);
             }

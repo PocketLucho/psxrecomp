@@ -661,6 +661,11 @@ static void perf_report(const DcGpuDisplay* d)
                      g_dc_pvr_stat[0], g_dc_pvr_stat[1], g_dc_pvr_stat[2], g_dc_pvr_stat[3]);
             dbgio_write_str(b);
             memset(g_dc_pvr_stat, 0, sizeof g_dc_pvr_stat);
+#ifdef DC_PROFILE
+            { extern unsigned g_dc_soft_stat[4];
+              snprintf(b, sizeof b, "[soft] shadowed %u other %u triangles %u area %u\n", g_dc_soft_stat[0], g_dc_soft_stat[1], g_dc_soft_stat[2], g_dc_soft_stat[3]);
+              dbgio_write_str(b); memset(g_dc_soft_stat, 0, sizeof g_dc_soft_stat); }
+#endif
         }
 #ifdef DC_LOG
         { void dc_cd_debug(char*, unsigned); void dc_mdec_debug(char*, unsigned); int dc_dma1_debug(void);
