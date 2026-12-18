@@ -1548,6 +1548,53 @@ void dc_gpu_pvr_movie_frame(const uint8_t* yp, const uint8_t* cbp, const uint8_t
        a reset). */
     scene_close();
     PW_DONE(3);             /* the last frame may still be drawn from it */
+#ifndef DC_PVR_SOFT_YUV
+    /* The PowerVR's YUV converter does the colour conversion: the planes go
+       in as 16x16 macroblocks (U 8x8, V 8x8, then Y as four 8x8 blocks)
+       through the store queues to the TA's YUV input and come out as a
+       YUV422 texture. Rows of blocks are padded to the 512-texel texture
+       width with dummy blocks. The TA takes them in order, so the frame's
+       polygon (sent after) sees the finished texture. */
+    const int bw = (w + 15) >> 4, bh = (h + 15) >> 4;
+    PVR_SET(PVR_YUV_ADDR, ((uint32_t)(uintptr_t)s_tex24) & 0xFFFFFF);
+    PVR_SET(PVR_YUV_CFG, ((uint32_t)(bh - 1) << 8) | (512 / 16 - 1));
+    (void)PVR_GET(PVR_YUV_CFG);
+    {
+        uint32_t* d = sq_lock((void*)PVR_TA_YUV_CONV);
+        unsigned q = 0;     /* which half of the store queues is next */
+        for (int by = 0; by < bh; by++) {
+            for (int bx = 0; bx < bw; bx++) {
+                /* 384 bytes = 12 queue flushes of 32 bytes (4 rows of 8) */
+                const uint8_t* pl[2] = { cbp + by * 8 * cs + bx * 8, crp + by * 8 * cs + bx * 8 };
+                for (int c = 0; c < 2; c++)
+                    for (int r = 0; r < 8; r += 4) {
+                        for (int k = 0; k < 4; k++) {
+                            const uint32_t* s_ = (const uint32_t*)(pl[c] + (r + k) * cs);
+                            d[q + k * 2] = s_[0]; d[q + k * 2 + 1] = s_[1];
+                        }
+                        sq_flush(d + q); q ^= 8;
+                    }
+                for (int b = 0; b < 4; b++) {
+                    const uint8_t* yb = yp + (by * 16 + (b >> 1) * 8) * ys + bx * 16 + (b & 1) * 8;
+                    for (int r = 0; r < 8; r += 4) {
+                        for (int k = 0; k < 4; k++) {
+                            const uint32_t* s_ = (const uint32_t*)(yb + (r + k) * ys);
+                            d[q + k * 2] = s_[0]; d[q + k * 2 + 1] = s_[1];
+                        }
+                        sq_flush(d + q); q ^= 8;
+                    }
+                }
+            }
+            for (int n = (512 / 16 - bw) * 12; n > 0; n--) {
+                for (int k = 0; k < 8; k++) d[q + k] = 0;
+                sq_flush(d + q); q ^= 8;
+            }
+        }
+        sq_wait();
+        sq_unlock();
+    }
+    const uint32_t tfmt = PVR_TXRFMT_YUV422 | PVR_TXRFMT_NONTWIDDLED;
+#else
     static uint16_t line[2][512] __attribute__((aligned(32)));
     const uint8_t* cl = s_yuv_clip + 384;
     const int bytes = (w * 2 + 31) & ~31;
@@ -1568,13 +1615,15 @@ void dc_gpu_pvr_movie_frame(const uint8_t* yp, const uint8_t* cbp, const uint8_t
             sq_cpy((uint8_t*)s_tex24 + (y + k) * 1024, o, (size_t)bytes);
         }
     }
+    const uint32_t tfmt = PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED;
+#endif
     scene_open_ex(0, 0, 1);
     DcPrim p; memset(&p, 0, sizeof p);
     p.n = 4; p.tex = 1; p.raw = 1; p.depth = 3;
 #ifndef DC_PVR_NO_FILTER
     s_filter = 1;
 #endif
-    send_header_ex(&p, s_tex24, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 512, 256);
+    send_header_ex(&p, s_tex24, tfmt, 512, 256);
     s_filter = 0;
     const float sw = (float)(w * 2), sh = (float)(h * 2);
     const float x0 = (640.0f - sw) * 0.5f, y0 = (480.0f - sh) * 0.5f;
