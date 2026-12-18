@@ -606,7 +606,7 @@ static void hud_update(const DcGpuDisplay* d)
     /* time the CPU spent blocked on the PowerVR, in ms per second, by
        where: R scene start (previous frame still rendering), T texture
        rewrite, B frame read back, O other */
-    { extern unsigned g_dc_pvr_wait_us[4]; unsigned s = t - last, w[4];
+    { extern unsigned g_dc_pvr_wait_us[8]; unsigned s = t - last, w[4];
       for (int i = 0; i < 4; i++) { w[i] = g_dc_pvr_wait_us[i] * 60u / s / 1000u; g_dc_pvr_wait_us[i] = 0; }
       snprintf(g_dc_hud_text[2], sizeof g_dc_hud_text[2], "W R%3u T%3u B%3u O%3u", w[0], w[1], w[2], w[3]); }
 #ifdef DC_SLOWCNT
@@ -671,6 +671,10 @@ static void perf_report(const DcGpuDisplay* d)
             { extern unsigned g_dc_soft_stat[4];
               snprintf(b, sizeof b, "[soft] shadowed %u other %u triangles %u area %u\n", g_dc_soft_stat[0], g_dc_soft_stat[1], g_dc_soft_stat[2], g_dc_soft_stat[3]);
               dbgio_write_str(b); memset(g_dc_soft_stat, 0, sizeof g_dc_soft_stat); }
+            { extern unsigned g_dc_rw_stat[8], g_dc_pvr_wait_us[8];
+              snprintf(b, sizeof b, "[rw] clut %u band %u refresh %u new %u page4 %u  W rb %u split %u rect %u\n", g_dc_rw_stat[1], g_dc_rw_stat[2], g_dc_rw_stat[3], g_dc_rw_stat[4], g_dc_rw_stat[5],
+                       g_dc_pvr_wait_us[4] / 1000, g_dc_pvr_wait_us[5] / 1000, g_dc_pvr_wait_us[6] / 1000); g_dc_pvr_wait_us[4] = g_dc_pvr_wait_us[5] = g_dc_pvr_wait_us[6] = 0;
+              dbgio_write_str(b); memset(g_dc_rw_stat, 0, sizeof g_dc_rw_stat); }
 #endif
         }
 #ifdef DC_LOG

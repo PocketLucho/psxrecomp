@@ -34,13 +34,19 @@
 
 /* Waits on the PowerVR, timed for the speed meter (dc_host_kos.c). */
 #ifdef DC_PERFHUD
-unsigned g_dc_pvr_wait_us[4];
+unsigned g_dc_pvr_wait_us[8];   /* [0..3] on the HUD; 4-7 split B for DC_PROFILE */
 #define PW_(k, call) do { uint64_t t0_ = timer_us_gettime64(); call; \
-    g_dc_pvr_wait_us[k] += (unsigned)(timer_us_gettime64() - t0_); } while (0)
+    unsigned d_ = (unsigned)(timer_us_gettime64() - t0_); g_dc_pvr_wait_us[(k) > 3 ? 2 : (k)] += d_; \
+    if ((k) > 3) g_dc_pvr_wait_us[k] += d_; } while (0)
 #else
 #define PW_(k, call) call
 #endif
+#ifndef DC_PVR_NO_DR
+static void dq_flush(void);
+#define PW_DONE(k) do { dq_flush(); PW_(k, pvr_wait_render_done()); } while (0)
+#else
 #define PW_DONE(k) PW_(k, pvr_wait_render_done())
+#endif
 #define PW_READY(k) PW_(k, pvr_wait_ready())
 
 /* Vertices and headers go straight to the tile accelerator through the
@@ -52,9 +58,32 @@ unsigned g_dc_pvr_wait_us[4];
 #define TA_BUF 0
 static int s_ta_n;                  /* unused: kept for the gathered build */
 static inline void ta_flush(void) {}
+/* Deferred part of a frame. A frame that reads itself is rendered in two
+   scenes (rtt_split): the first into a texture, the rest on screen. The
+   second could only be opened once the PowerVR took the first, that is once
+   it had finished rendering the previous frame: 12-37% of the console's time
+   was spent waiting there in the flames. Instead its vertices are gathered
+   in RAM (s_defer 1) and sent when the PowerVR is ready: on a later check,
+   at the latest before the next frame or any wait on the PowerVR. A frame
+   closed before that stays pending (s_defer 2). */
+#define DQ_MAX (256 * 1024)
+static uint8_t s_dq[DQ_MAX] __attribute__((aligned(32)));
+static int s_dq_n, s_defer;
+static void dq_flush(void);
+static inline void* dq_slot(void)
+{
+    if (s_dq_n + 32 > DQ_MAX) { dq_flush(); return 0; }
+    void* t = s_dq + s_dq_n; s_dq_n += 32; return t;
+}
 static inline void ta_put(const void* d, size_t n)
 {
     const uint32_t* s = (const uint32_t*)d;
+    for (; n >= 32 && s_defer; n -= 32, s += 8) {
+        uint32_t* t = (uint32_t*)dq_slot();
+        if (!t) break;                  /* sent: the rest goes straight */
+        t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
+        t[4] = s[4]; t[5] = s[5]; t[6] = s[6]; t[7] = s[7];
+    }
     for (; n >= 32; n -= 32, s += 8) {
         uint32_t* t = (uint32_t*)pvr_dr_target();
         t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
@@ -419,6 +448,12 @@ static pvr_ptr_t small_for(const DcPrim* p, uint32_t key, uint32_t win, uint32_t
    its sprites show the new contents for a frame (on the console only;
    emulators render at once). Waits at most once a frame. */
 static uint32_t s_render_waited;
+#ifdef DC_PROFILE
+unsigned g_dc_rw_stat[8]; static int s_rw_site;
+#define REWRITE(u, site) (s_rw_site = (site), before_rewrite(u))
+#else
+#define REWRITE(u, site) before_rewrite(u)
+#endif
 static void before_rewrite(uint32_t used)
 {
 #ifdef DC_CONVSTAT
@@ -430,6 +465,9 @@ static void before_rewrite(uint32_t used)
 #endif
         PW_DONE(1);
         s_render_waited = s_frame;
+#ifdef DC_PROFILE
+        g_dc_rw_stat[s_rw_site & 7]++;
+#endif
     }
 }
 
@@ -566,7 +604,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
             if (depth < 2 && cs != e->cst) {
                 e->cst = cs;
                 uint32_t h = clut_hash(p);
-                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells); before_rewrite(was);
+                if (h != e->chash) { e->chash = h; memset(e->cells, 0, sizeof e->cells); REWRITE(was, 1);
 #ifdef DC_LOG
                     g_dc_tex_stat[1]++;
 #endif
@@ -578,7 +616,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
 #ifdef DC_CONVSTAT
                     { uint32_t hh = area_hash((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16); s_cvh[hh == e->bh[b] ? 0 : 1]++; e->bh[b] = hh; }
 #endif
-                    e->bst[b] = bs; e->cells[b] = 0; before_rewrite(was);
+                    e->bst[b] = bs; e->cells[b] = 0; REWRITE(was, 2);
 #ifdef DC_LOG
                     g_dc_tex_stat[2]++;
 #endif
@@ -640,7 +678,7 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
         snprintf(b, sizeof b, "[new %u] slot %d/%d-%d d%d tp=%u,%u clut=%u,%u win=%dx%d+%d,%d old key %08lx used %u\n", s_frame, victim, s_tex0, s_ntex, depth, p->tp_x, p->tp_y, p->clut_x, p->clut_y, win_w(p), win_h(p), p->tw_u0, p->tw_v0, (unsigned long)e->key, e->used); dbgio_write_str(b); } }
 
 #endif
-    before_rewrite(e->used);
+    REWRITE(e->used, s_tex[victim].key == key && s_tex[victim].win == win ? 3 : 4);
     /* plain CPU copy: the store queues are busy feeding the TA */
     if (banded) {
         memset(e->cells, 0, sizeof e->cells);
@@ -761,6 +799,20 @@ static pvr_ptr_t page4_for_(const DcPrim* p, uint32_t key, int* slot)
             if (e->stamp == st) { e->used = s_frame; *slot = i; return e->tex; }
             if (e->used == s_frame) { e->key = ~0u; retired(); continue; }   /* drawn from in this frame: elsewhere */
             if (!eight) {
+                /* drawn from by the previous frame, which the PowerVR may
+                   still be rendering: rewriting it in place would wait for
+                   that (a page the game changes every frame, in battles and
+                   dialogs, cost 20-30% of the console's time). Converted
+                   again into a free page instead. */
+                if (e->used + 1u == s_frame) {
+                    int changed = 0;
+                    for (int b = 0; b < 16 && !changed; b++) changed = g_dc_vram_gen[(by0 + b) & 31][bx] != e->gen[b];
+                    if (changed) {
+                        int fr = 0;
+                        for (int j = 0; j < np && !fr; j++) fr = j != i && s_frame - pages[j].used >= 2;
+                        if (fr) { e->key = ~0u; retired(); continue; }
+                    }
+                }
                 /* 4-bit page (one 64-wide block column): redo only the
                    16-row bands written since, in place */
                 uint16_t* t = (uint16_t*)e->tex;
@@ -768,7 +820,7 @@ static pvr_ptr_t page4_for_(const DcPrim* p, uint32_t key, int* slot)
                     uint32_t g = g_dc_vram_gen[(by0 + b) & 31][bx];
                     if (g == e->gen[b]) continue;
                     e->gen[b] = g;
-                    before_rewrite(e->used);
+                    REWRITE(e->used, 5);
                     for (int y = b * 16; y < b * 16 + 16; y += 2) {
                         const uint16_t* r0 = &g_dc_vram[((p->tp_y + (uint32_t)y) & 511) << 10];
                         const uint16_t* r1 = &g_dc_vram[((p->tp_y + (uint32_t)y + 1) & 511) << 10];
@@ -989,6 +1041,9 @@ static void fbk_set(int on)
 }
 static void scene_open_ex(int ox, int oy, int cleared)
 {
+#ifndef DC_PVR_NO_DR
+    dq_flush();
+#endif
     PW_READY(0);
     if (s_fbk) {
         s_slot = buf_slot(ox, oy);
@@ -1061,7 +1116,7 @@ static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw,
 static unsigned s_sync;
 static void rtt_readback(void)
 {
-    PW_DONE(2);
+    PW_DONE(4);
     DcGpuDisplay d; dc_gpu_display(&d);
     int w = d.w > 0 ? d.w : 320, h = d.h > 0 ? d.h : 240;
     const volatile uint16_t* src = (const volatile uint16_t*)s_rtt;
@@ -1091,12 +1146,33 @@ static void rtt_split(void)
     pvr_list_finish();
     pvr_scene_finish();
     if (s_sync) rtt_readback();
-    PW_READY(2);
-    pvr_scene_begin();
-    pvr_list_begin(PVR_LIST_TR_POLY);
+#ifndef DC_PVR_NO_DR
+    if (pvr_check_ready() < 0) { s_defer = 1; s_dq_n = 0; }   /* not taken yet: gather */
+    else
+#else
+    PW_READY(5);
+#endif
+    { pvr_scene_begin(); pvr_list_begin(PVR_LIST_TR_POLY); }
     s_rtt_scene = 0; s_rtt_split = 1; s_hdr_key = ~0u;
     rtt_quad();
 }
+#ifndef DC_PVR_NO_DR
+/* Send the gathered part (waiting for the PowerVR if it still has not taken
+   the previous scene): an open part goes on straight to the TA, a closed
+   one is finished. */
+static void dq_flush(void)
+{
+    if (!s_defer) return;
+    const int closed = s_defer == 2;
+    s_defer = 0;
+    PW_READY(5);
+    pvr_scene_begin();
+    pvr_list_begin(PVR_LIST_TR_POLY);
+    if (s_dq_n) pvr_prim(s_dq, (size_t)s_dq_n);
+    s_dq_n = 0;
+    if (closed) { pvr_list_finish(); pvr_scene_finish(); }
+}
+#endif
 
 /* s_rtt over the whole screen, texel for pixel. */
 static void rtt_quad(void) { rtt_quad_of(s_rtt); }
@@ -1127,7 +1203,7 @@ static void scene_sync(void)
     pvr_list_finish();
     pvr_scene_finish();
     rtt_readback();
-    PW_READY(2);
+    PW_READY(4);
     pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
     pvr_list_begin(PVR_LIST_TR_POLY);
     s_hdr_key = ~0u;
@@ -1293,8 +1369,11 @@ static void scene_close(void)
     hud_draw();
 #endif
     ta_flush();
-    pvr_list_finish();
-    pvr_scene_finish();
+#ifndef DC_PVR_NO_DR
+    if (s_defer) { s_defer = 2; if (pvr_check_ready() == 0) dq_flush(); }
+    else
+#endif
+    { pvr_list_finish(); pvr_scene_finish(); }
     s_scene = 0;
     g_dc_pvr_stat[3]++;
 #ifdef DC_PVR_LEND_TEST3
@@ -1512,6 +1591,9 @@ static void dc_gpu_pvr_vblank_(void)
       snprintf(b, sizeof b, "[clut] max distinct per frame: 4-bit %d 8-bit %d\n", s_cl_max[0], s_cl_max[1]);
       s_cl_max[0] = s_cl_max[1] = 0;
       dbgio_write_str(b); memset(s_tstat, 0, sizeof s_tstat); memset(s_pstat, 0, sizeof s_pstat); } }
+#endif
+#ifndef DC_PVR_NO_DR
+    if (s_defer && pvr_check_ready() == 0) dq_flush();
 #endif
     if (s_scene && s_prims && ++s_vblanks_open >= 4 && s_vbl_since_flip > 120) scene_close();
     /* software frames in a game that does not flip */
@@ -1870,7 +1952,10 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 #ifdef DC_PVR_NO_DR
         pvr_vertex_t* const o = xf ? &vb[k] : (pvr_vertex_t*)(s_ta + s_ta_n) + k;
 #else
-        pvr_vertex_t* const o = xf ? &vb[k] : (pvr_vertex_t*)pvr_dr_target();   /* written straight to the TA */
+        pvr_vertex_t* o = xf ? &vb[k] : 0;
+        int dq = 0;
+        if (!xf && s_defer) { o = (pvr_vertex_t*)dq_slot(); dq = o != 0; }
+        if (!o) o = (pvr_vertex_t*)pvr_dr_target();   /* written straight to the TA */
 #endif
         const DcPrimVtx* v = &p->v[k];
         o->flags = k == p->n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
@@ -1885,7 +1970,7 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
         o->argb = colour(p, v, a);
         o->oargb = 0;
 #ifndef DC_PVR_NO_DR
-        if (!xf) pvr_dr_commit(o);
+        if (!xf && !dq) pvr_dr_commit(o);
 #endif
     }
 #ifdef DC_PVR_NO_DR
@@ -2117,7 +2202,7 @@ static void rtt_rect(int sx, int sy, int dx, int dy, int w, int h)
    keeps a copy of the logo screen and restores it every frame). */
 static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, int dy, int w, int h)
 {
-    PW_DONE(2);
+    PW_DONE(6);
     const volatile uint16_t* src = (const volatile uint16_t*)t;
     for (int y = 0; y < h; y++) {
         int ry = (int)((float)(sy - oy + y) * s_sy);
