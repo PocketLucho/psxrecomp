@@ -184,8 +184,11 @@ static void span_setup(SpanCtx* c, const Shade* s, int r, int g, int b)
 }
 
 static inline __attribute__((always_inline)) void span(const SpanCtx* c, uint16_t* drow, int x, int n,
-    int32_t* at, const int32_t* dx, const int TEX, const int GOUR, const int SEMI, const int MOD)
+    int32_t* at, const int32_t* dx, const int TEX, const int GOUR, const int SEMI, const int MOD, const int DEPTH)
 {
+    const int chk = c->check_mask; const uint16_t setb = c->set_bit;
+    const uint16_t* const crow = c->clut_row; const uint32_t cx = c->clut_x, tpx = c->tp_x, tpy = c->tp_y;
+    const uint32_t mu_ = c->mask_u, ou = c->or_u, mv_ = c->mask_v, ov = c->or_v;
     int32_t r = at[0], g = at[1], b = at[2], u = at[3], v = at[4];
     const int32_t dr = dx[0], dg = dx[1], db = dx[2], du = dx[3], dv = dx[4];
     for (; n > 0; n--, x++) {
@@ -193,18 +196,18 @@ static inline __attribute__((always_inline)) void span(const SpanCtx* c, uint16_
         uint16_t col;
         int semi = SEMI;
         if (TEX) {
-            uint32_t tu = (((uint32_t)u >> 16) & c->mask_u) | c->or_u;
-            uint32_t tv = (((uint32_t)v >> 16) & c->mask_v) | c->or_v;
-            const uint16_t* trow = &g_dc_vram[((c->tp_y + tv) & 511) << 10];
+            uint32_t tu = (((uint32_t)u >> 16) & mu_) | ou;
+            uint32_t tv = (((uint32_t)v >> 16) & mv_) | ov;
+            const uint16_t* trow = &g_dc_vram[((tpy + tv) & 511) << 10];
             uint16_t t;
-            if (c->depth == 0) {
-                uint16_t w = trow[(c->tp_x + (tu >> 2)) & 1023];
-                t = c->clut_row[(c->clut_x + ((w >> ((tu & 3) * 4)) & 0xF)) & 1023];
-            } else if (c->depth == 1) {
-                uint16_t w = trow[(c->tp_x + (tu >> 1)) & 1023];
-                t = c->clut_row[(c->clut_x + ((w >> ((tu & 1) * 8)) & 0xFF)) & 1023];
+            if (DEPTH == 0) {
+                uint16_t w = trow[(tpx + (tu >> 2)) & 1023];
+                t = crow[(cx + ((w >> ((tu & 3) * 4)) & 0xF)) & 1023];
+            } else if (DEPTH == 1) {
+                uint16_t w = trow[(tpx + (tu >> 1)) & 1023];
+                t = crow[(cx + ((w >> ((tu & 1) * 8)) & 0xFF)) & 1023];
             } else
-                t = trow[(c->tp_x + tu) & 1023];
+                t = trow[(tpx + tu) & 1023];
             u += du; v += dv;
             if (GOUR) { r += dr; g += dg; b += db; }
             if (!t) continue;
@@ -219,9 +222,9 @@ static inline __attribute__((always_inline)) void span(const SpanCtx* c, uint16_
             if (GOUR) { r += dr; g += dg; b += db; }
         }
         uint16_t* d = &drow[x & 1023];
-        if (c->check_mask && (*d & 0x8000)) continue;
+        if (chk && (*d & 0x8000)) continue;
         if (semi) col = blend(*d, col, (int)c->semi_mode);
-        *d = col | c->set_bit;
+        *d = col | setb;
     }
 }
 
@@ -280,7 +283,8 @@ static void triangle(const Shade* s, Vtx a, Vtx b, Vtx c)
     span_setup(&sc, s, a.r, a.g, a.b);
     /* modulation is needed unless the texture is raw or the colour is a flat 128 */
     int mod = s->tex && !s->raw && (gour || a.r != 128 || a.g != 128 || a.b != 128);
-    int mode = (s->tex ? 1 : 0) | (gour ? 2 : 0) | (s->semi ? 4 : 0) | (mod ? 8 : 0);
+    int mode = (s->tex ? 1 : 0) | (gour ? 2 : 0) | (s->semi ? 4 : 0) | (mod ? 8 : 0) |
+               (s->tex ? (int)(s->depth > 2 ? 2 : s->depth) << 4 : 0);   /* 15-bit for depth 2 and 3 */
     const int wmax = maxx - minx;
     for (int y = miny; y <= maxy; y++, e[0] += ky[0], e[1] += ky[1], e[2] += ky[2]) {
         int lo = 0, hi = wmax;
@@ -297,11 +301,13 @@ static void triangle(const Shade* s, Vtx a, Vtx b, Vtx c)
         uint16_t* drow = &g_dc_vram[(y & 511) << 10];
         int x0 = minx + lo, n = hi - lo + 1;
         switch (mode) {
-#define SPAN(T, GO, SE, MO) case (T) | (GO) << 1 | (SE) << 2 | (MO) << 3: \
-            span(&sc, drow, x0, n, at, dx, T, GO, SE, MO); break;
-        SPAN(0,0,0,0) SPAN(0,1,0,0) SPAN(0,0,1,0) SPAN(0,1,1,0)
-        SPAN(1,0,0,0) SPAN(1,1,0,0) SPAN(1,0,1,0) SPAN(1,1,1,0)
-        SPAN(1,0,0,1) SPAN(1,1,0,1) SPAN(1,0,1,1) SPAN(1,1,1,1)
+#define SPAN(T, GO, SE, MO, D) case (T) | (GO) << 1 | (SE) << 2 | (MO) << 3 | (D) << 4: \
+            span(&sc, drow, x0, n, at, dx, T, GO, SE, MO, D); break;
+#define SPAND(D) SPAN(1,0,0,0,D) SPAN(1,1,0,0,D) SPAN(1,0,1,0,D) SPAN(1,1,1,0,D) \
+                 SPAN(1,0,0,1,D) SPAN(1,1,0,1,D) SPAN(1,0,1,1,D) SPAN(1,1,1,1,D)
+        SPAN(0,0,0,0,0) SPAN(0,1,0,0,0) SPAN(0,0,1,0,0) SPAN(0,1,1,0,0)
+        SPAND(0) SPAND(1) SPAND(2)
+#undef SPAND
 #undef SPAN
         }
     }
@@ -418,7 +424,7 @@ static void rectangle(const uint32_t* w)
     SpanCtx sc;
     span_setup(&sc, &s, r, g, b);
     int mod = s.tex && !s.raw && (r != 128 || g != 128 || b != 128);
-    int mode = (s.tex ? 1 : 0) | (s.semi ? 4 : 0) | (mod ? 8 : 0);
+    int mode = (s.tex ? 1 : 0) | (s.semi ? 4 : 0) | (mod ? 8 : 0) | (s.tex ? (int)(s.depth > 2 ? 2 : s.depth) << 4 : 0);
     int32_t dx[5] = {0, 0, 0, fx ? -65536 : 65536, 0};
     int n = xe - xs + 1;
     int32_t u_s = (fx ? u0 - (xs - x) : u0 + (xs - x)) * 65536;
@@ -427,9 +433,11 @@ static void rectangle(const uint32_t* w)
         int32_t at[5] = {0, 0, 0, u_s, (fy ? v0 - yy : v0 + yy) * 65536};
         uint16_t* drow = &g_dc_vram[(py & 511) << 10];
         switch (mode) {
-#define SPAN(T, SE, MO) case (T) | (SE) << 2 | (MO) << 3: \
-            span(&sc, drow, xs, n, at, dx, T, 0, SE, MO); break;
-        SPAN(0,0,0) SPAN(0,1,0) SPAN(1,0,0) SPAN(1,1,0) SPAN(1,0,1) SPAN(1,1,1)
+#define SPAN(T, SE, MO, D) case (T) | (SE) << 2 | (MO) << 3 | (D) << 4: \
+            span(&sc, drow, xs, n, at, dx, T, 0, SE, MO, D); break;
+#define SPAND(D) SPAN(1,0,0,D) SPAN(1,1,0,D) SPAN(1,0,1,D) SPAN(1,1,1,D)
+        SPAN(0,0,0,0) SPAN(0,1,0,0) SPAND(0) SPAND(1) SPAND(2)
+#undef SPAND
 #undef SPAN
         }
     }

@@ -685,11 +685,35 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
         e->cst = cs; e->chash = depth < 2 ? clut_hash(p) : 0;
         for (int b = 0; b < 16; b++) e->bst[b] = stamp_of((int)p->tp_x, tw, (int)p->tp_y + b * 16, 16);
         for (int b = b0; b <= b1; b++) { fill_cells(e, p, b, cols); e->cells[b] = (uint16_t)cols; }
+    } else if (depth == 3) {
+        /* VRAM as is (the frame blitted over a software-drawn light frame,
+           every frame): converted straight into the texture, two texels a
+           store, without the bounce through s_conv */
+        uint32_t* d = (uint32_t*)e->tex;
+        const uint32_t tx = p->tp_x & 1023;
+        for (int v = 0; v < 256; v++, d += 128) {
+            const uint16_t* row = &g_dc_vram[((p->tp_y + (uint32_t)v) & 511) << 10];
+            if (tx + 256 <= 1024) {
+                const uint16_t* r = row + tx;
+                for (int u = 0; u < 256; u += 2) {
+                    uint32_t c0 = r[u], c1 = r[u + 1];
+                    c0 = 0x8000 | ((c0 & 31) << 10) | (c0 & (31 << 5)) | ((c0 >> 10) & 31);
+                    c1 = 0x8000 | ((c1 & 31) << 10) | (c1 & (31 << 5)) | ((c1 >> 10) & 31);
+                    d[u >> 1] = c0 | c1 << 16;
+                }
+            } else
+                for (int u = 0; u < 256; u += 2) {
+                    uint32_t c0 = row[(tx + (uint32_t)u) & 1023], c1 = row[(tx + (uint32_t)u + 1) & 1023];
+                    c0 = 0x8000 | ((c0 & 31) << 10) | (c0 & (31 << 5)) | ((c0 >> 10) & 31);
+                    c1 = 0x8000 | ((c1 & 31) << 10) | (c1 & (31 << 5)) | ((c1 >> 10) & 31);
+                    d[u >> 1] = c0 | c1 << 16;
+                }
+        }
     } else {
         convert(p, 0, 256, 0, 256);
         uint32_t* d = (uint32_t*)e->tex;
         const uint32_t* s = (const uint32_t*)s_conv;
-        const int words = depth == 3 ? 256 * 256 / 2 : win_w(p) * win_h(p) / 2;
+        const int words = win_w(p) * win_h(p) / 2;
         for (int i = 0; i < words; i += 4) { d[i] = s[i]; d[i + 1] = s[i + 1]; d[i + 2] = s[i + 2]; d[i + 3] = s[i + 3]; }
     }
     if (!banded) memset(e->cells, 0xFF, sizeof e->cells);
