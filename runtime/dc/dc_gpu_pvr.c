@@ -32,6 +32,17 @@
 #include <string.h>
 #include <stdio.h>
 
+/* Waits on the PowerVR, timed for the speed meter (dc_host_kos.c). */
+#ifdef DC_PERFHUD
+unsigned g_dc_pvr_wait_us[4];
+#define PW_(k, call) do { uint64_t t0_ = timer_us_gettime64(); call; \
+    g_dc_pvr_wait_us[k] += (unsigned)(timer_us_gettime64() - t0_); } while (0)
+#else
+#define PW_(k, call) call
+#endif
+#define PW_DONE(k) PW_(k, pvr_wait_render_done())
+#define PW_READY(k) PW_(k, pvr_wait_ready())
+
 /* Vertices and headers go straight to the tile accelerator through the
    store queues (KOS direct rendering, as the Silent Hill port does): the
    open list holds the store queue mapping, so nothing is gathered in RAM
@@ -417,7 +428,7 @@ static void before_rewrite(uint32_t used)
 #ifdef DC_CONVSTAT
         { extern unsigned g_tile_st[8]; g_tile_st[6]++; }
 #endif
-        pvr_wait_render_done();
+        PW_DONE(1);
         s_render_waited = s_frame;
     }
 }
@@ -960,11 +971,11 @@ static void fbk_set(int on)
         s_tex0 = LEND_SLOTS;
         /* written once by the CPU: a texture cache keyed on these addresses
            (an emulator's) lets go of the slots' old pages */
-        pvr_wait_render_done();
+        PW_DONE(3);
         sq_set32(s_lend, 0, 2 * RTT_W * RTT_H * 2);
         s_rtts[1] = s_lend; s_rtts[2] = (uint8_t*)s_lend + RTT_W * RTT_H * 2;
     } else {
-        pvr_wait_render_done();         /* the PowerVR may still draw into them */
+        PW_DONE(3);         /* the PowerVR may still draw into them */
 #ifndef DC_PVR_LEND_TEST2
         s_tex0 = 0;
 #endif
@@ -978,7 +989,7 @@ static void fbk_set(int on)
 }
 static void scene_open_ex(int ox, int oy, int cleared)
 {
-    pvr_wait_ready();
+    PW_READY(0);
     if (s_fbk) {
         s_slot = buf_slot(ox, oy);
         s_rtt = s_rtts[s_scr];
@@ -1050,7 +1061,7 @@ static void send_header_ex(const DcPrim* p, pvr_ptr_t tex, uint32_t fmt, int tw,
 static unsigned s_sync;
 static void rtt_readback(void)
 {
-    pvr_wait_render_done();
+    PW_DONE(2);
     DcGpuDisplay d; dc_gpu_display(&d);
     int w = d.w > 0 ? d.w : 320, h = d.h > 0 ? d.h : 240;
     const volatile uint16_t* src = (const volatile uint16_t*)s_rtt;
@@ -1080,7 +1091,7 @@ static void rtt_split(void)
     pvr_list_finish();
     pvr_scene_finish();
     if (s_sync) rtt_readback();
-    pvr_wait_ready();
+    PW_READY(2);
     pvr_scene_begin();
     pvr_list_begin(PVR_LIST_TR_POLY);
     s_rtt_scene = 0; s_rtt_split = 1; s_hdr_key = ~0u;
@@ -1116,7 +1127,7 @@ static void scene_sync(void)
     pvr_list_finish();
     pvr_scene_finish();
     rtt_readback();
-    pvr_wait_ready();
+    PW_READY(2);
     pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
     pvr_list_begin(PVR_LIST_TR_POLY);
     s_hdr_key = ~0u;
@@ -1210,7 +1221,7 @@ void dc_gpu_pvr_ovl_upload(const uint16_t* argb4444, int w, int h)
 {
     if (!s_ovl_tex) { s_ovl_tex = pvr_mem_malloc((size_t)w * (size_t)h * 2); s_ovl_w = w; s_ovl_h = h; }
     if (!s_ovl_tex || w != s_ovl_w || h != s_ovl_h) return;
-    pvr_wait_render_done();
+    PW_DONE(3);
     memcpy((void*)s_ovl_tex, argb4444, (size_t)w * (size_t)h * 2);
 }
 void dc_gpu_pvr_origin(int* ox, int* oy) { *ox = s_ox; *oy = s_oy; }
@@ -1433,7 +1444,7 @@ void dc_gpu_pvr_movie_frame(const uint8_t* yp, const uint8_t* cbp, const uint8_t
        the PowerVR's TA waiting for a list end forever (no picture again until
        a reset). */
     scene_close();
-    pvr_wait_render_done();             /* the last frame may still be drawn from it */
+    PW_DONE(3);             /* the last frame may still be drawn from it */
     static uint16_t line[2][512] __attribute__((aligned(32)));
     const uint8_t* cl = s_yuv_clip + 384;
     const int bytes = (w * 2 + 31) & ~31;
@@ -2106,7 +2117,7 @@ static void rtt_rect(int sx, int sy, int dx, int dy, int w, int h)
    keeps a copy of the logo screen and restores it every frame). */
 static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, int dy, int w, int h)
 {
-    pvr_wait_render_done();
+    PW_DONE(2);
     const volatile uint16_t* src = (const volatile uint16_t*)t;
     for (int y = 0; y < h; y++) {
         int ry = (int)((float)(sy - oy + y) * s_sy);

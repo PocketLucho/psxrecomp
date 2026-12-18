@@ -10,6 +10,14 @@
 #include "dc_gpu.h"
 #include <string.h>
 #include <stdio.h>
+
+/* forward 16-bit copy for overlapping rows (dst left of src); kept out of
+   GCC's loop-to-memmove rewrite */
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+static void copy_fwd16(uint16_t* d, const uint16_t* s, int n)
+{
+    for (int x = 0; x < n; x++) d[x] = s[x];
+}
 #ifdef DC_PVR_SCENELOG
 void dc_host_log(const char* s);
 #endif
@@ -551,7 +559,13 @@ static void execute(const uint32_t* w, int n)
             !(dy == sy && dx > sx && dx < sx + ww)) {
             /* top to bottom, a row at a time: the same as pixel by pixel, since
                no row is copied onto itself further right */
-            for (int y = 0; y < hh; y++) memmove(px(dx, dy + y), px(sx, sy + y), (size_t)ww * 2);
+            if (dy != sy || dx + ww <= sx || sx + ww <= dx)
+                /* rows that do not overlap: memcpy (newlib's memmove goes a
+                   byte at a time when the two rows are not 4-byte aligned
+                   alike, 7-12% of the console's time in the flame effects) */
+                for (int y = 0; y < hh; y++) memcpy(px(dx, dy + y), px(sx, sy + y), (size_t)ww * 2);
+            else
+                for (int y = 0; y < hh; y++) copy_fwd16(px(dx, dy + y), px(sx, sy + y), ww);
         } else
         for (int y = 0; y < hh; y++)
             for (int x = 0; x < ww; x++) {

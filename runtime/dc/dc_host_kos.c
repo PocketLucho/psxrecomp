@@ -603,6 +603,12 @@ static void hud_update(const DcGpuDisplay* d)
     snprintf(g_dc_hud_text[1], sizeof g_dc_hud_text[1], "J%2u E%2u G%2u P%2u S%2u C%2u M%2u I%2u",
              P_(DC_PH_GAME), P_(DC_PH_WAIT), P_(DC_PH_GPU), P_(DC_PH_PVR), P_(DC_PH_SPU), P_(DC_PH_CD), P_(DC_PH_MDEC), P_(DC_PH_IRQ));
 #undef P_
+    /* time the CPU spent blocked on the PowerVR, in ms per second, by
+       where: R scene start (previous frame still rendering), T texture
+       rewrite, B frame read back, O other */
+    { extern unsigned g_dc_pvr_wait_us[4]; unsigned s = t - last, w[4];
+      for (int i = 0; i < 4; i++) { w[i] = g_dc_pvr_wait_us[i] * 60u / s / 1000u; g_dc_pvr_wait_us[i] = 0; }
+      snprintf(g_dc_hud_text[2], sizeof g_dc_hud_text[2], "W R%3u T%3u B%3u O%3u", w[0], w[1], w[2], w[3]); }
 #ifdef DC_SLOWCNT
     { extern volatile uint32_t g_dc_slowcnt; static uint32_t c0; uint32_t c = g_dc_slowcnt;
       extern uint32_t g_dc_slowh[1025]; unsigned top[3] = {0, 0, 0}, tc[3] = {0, 0, 0};
@@ -628,7 +634,7 @@ static void hud_update(const DcGpuDisplay* d)
       g0 = g_dc_stats.gte_ops; d0 = g_dc_stats.dispatches; w0 = g_dc_stats.gp0_words; }
 #endif
 #ifdef DC_PROFHUD
-    { static unsigned secs; if (++secs % 4 == 0) ph_report(g_dc_hud_text + 2, DC_HUD_LINES - 2); }
+    { static unsigned secs; if (++secs % 4 == 0) ph_report(g_dc_hud_text + 3, DC_HUD_LINES - 3); }
 #endif
     g_dc_hud_gen++;
     last = t; polls = flips = 0;

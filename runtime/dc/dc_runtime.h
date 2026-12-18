@@ -28,13 +28,13 @@ extern volatile uint8_t g_dc_phase;
 #define DC_PHASE_END() do { } while (0)
 #endif
 
-/* HUD text lines: the speed meter, and with DC_PROFHUD the busiest code */
+/* HUD text lines: the speed meter, PowerVR waits, and with DC_PROFHUD the busiest code */
 #ifdef DC_PROFHUD
-#define DC_HUD_LINES 6
+#define DC_HUD_LINES 7
 #define DC_HUD_TEXH 256
 #else
-#define DC_HUD_LINES 2
-#define DC_HUD_TEXH 64
+#define DC_HUD_LINES 3
+#define DC_HUD_TEXH 128
 #endif
 
 static inline uint32_t dc_phys(uint32_t a) { return a & 0x1FFFFFFFu; }
