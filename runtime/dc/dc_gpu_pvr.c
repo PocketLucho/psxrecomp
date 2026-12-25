@@ -142,6 +142,10 @@ unsigned g_dc_tex_stat[8];   /* DC_LOG: cells filled, clut resets, band resets, 
 /* Frames left to draw in software: set when the game textures from a frame
    buffer (feedback effects), which the PowerVR's frames never reach. */
 unsigned g_dc_pvr_frame;
+#ifdef DC_SOFTLOG
+unsigned g_dc_softlog[4][2], g_dc_softlog_shown[3], g_dc_softlog_why[4];   /* see dc_gpu_hw_prim */
+#endif
+unsigned g_dc_sw_shown;     /* frames shown from VRAM (drawn in software): SW on the speed meter */
 static unsigned s_soft_frames;          /* prims drawn, prims declined, textures converted, scenes */
 
 /* Render to texture, for frames that texture from themselves (the heat
@@ -150,10 +154,18 @@ static unsigned s_soft_frames;          /* prims drawn, prims declined, textures
    scene is finished there and a new one shows s_rtt and the tiles over it. */
 #define RTT_W 1024
 #define RTT_H 512
+/* Render targets are 640x480 with a 640-pixel stride (600 KB) instead of a
+   1024x512 power-of-two texture (1 MB): headers still say 1024x512, so
+   u and v keep their scale, and X32_STRIDE makes the PowerVR step rows by
+   the stride. The two lent feedback targets then take 10 texture slots
+   instead of 16, which kept the title logo out of feedback (it ran out of
+   slots and went back to software). */
+#define RTT_STRIDE 640
+#define RTT_BYTES (RTT_STRIDE * 480 * 2)
 /* The PowerVR writes the render target in the display's pixel format, 0555
    here (PM_RGB555), with bit 15 from FB_W_CTRL's K value, set to 1 at init:
    read as ARGB1555 that is opaque. */
-#define RTT_FMT (PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED)
+#define RTT_FMT (PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED | PVR_TXRFMT_X32_STRIDE)
 static pvr_ptr_t s_rtt;
 static int s_rtt_want;              /* the last frames read themselves */
 static int s_rtt_scene;             /* the open scene renders into s_rtt */
@@ -200,21 +212,40 @@ static uint32_t s_starved = ~0u >> 1;
    drawn from), so a scene that starves again soon after the hold gets a
    hold twice as long each time, up to a minute. */
 static uint32_t s_hold = STARVE_HOLD;
+#ifdef DC_SOFTLOG
+static void starve_log(void);
+#endif
 static void starve(void)
 {
     if (s_frame == s_starved) return;
+#ifdef DC_SOFTLOG
+    starve_log();
+#endif
     s_hold = (uint32_t)(s_frame - s_starved) < s_hold + 600u ? (s_hold * 2 > 3600u ? 3600u : s_hold * 2) : STARVE_HOLD;
     s_starved = s_frame;
 }
 /* Light frames render to a texture and start from the last picture
    (s_fbk, see scene_open_ex); the two extra targets they need are the
    memory of the first LEND_SLOTS texture slots, lent while they last. */
-#define LEND_SLOTS 16
+#define LEND_SLOTS 10
+_Static_assert(LEND_SLOTS * 256 * 256 * 2 >= 2 * RTT_BYTES, "lent slots hold two render targets");
 static pvr_ptr_t s_lend;
 #ifdef DC_PVR_LEND_TEST2
 static int s_tex0 = LEND_SLOTS;
 #else
 static int s_tex0;                  /* first texture slot in use */
+#endif
+#ifdef DC_SOFTLOG
+static void starve_log(void)
+{
+    { static uint32_t last; if (s_frame - last >= 60) { last = s_frame; unsigned n[4] = {0}, busy = 0, win = 0;
+        for (int i = s_tex0; i < s_ntex; i++) if (s_frame - s_tex[i].used < 2) { busy++; n[s_tex[i].key >> 30]++; win += s_tex[i].win != 0; }
+        char b[128]; snprintf(b, sizeof b, "[starve %u] slots %d-%d busy %u: d0 %u d1 %u d2 %u blit %u windowed %u\n", s_frame, s_tex0, s_ntex, busy, n[0], n[1], n[2], n[3], win);
+        dbgio_write_str(b);
+        int o = 0; for (int i = s_tex0; i < s_ntex && o < 110; i++) if (s_frame - s_tex[i].used < 2)
+            o += snprintf(b + o, sizeof b - o, " %u:%ux%u", s_frame - s_tex[i].used, s_tex[i].win & 511, s_tex[i].win >> 9 & 511);
+        snprintf(b + o, sizeof b - o, "\n"); dbgio_write_str(b); } }
+}
 #endif
 static int s_fbk, s_fbk_next;
 static uint16_t s_conv[256 * 256] __attribute__((aligned(32)));
@@ -654,6 +685,16 @@ static pvr_ptr_t texture_for_(const DcPrim* p)
            may still be drawing that one) */
         if (s_frame - e->used >= 2 && (victim < 0 || e->used < s_tex[victim].used)) victim = i;
     }
+    if (victim < 0) {
+        /* every slot was drawn from in this frame or the last: wait for the
+           PowerVR to finish the last frame (once a frame), then its slots
+           are free. The village fly-over in the prologue needs more slots
+           over two frames than a feedback frame has, and starving sent it
+           to software for good. */
+        if (s_render_waited != s_frame) { PW_DONE(1); s_render_waited = s_frame; }
+        for (int i = s_tex0; i < s_ntex; i++)
+            if (s_tex[i].used != s_frame && (victim < 0 || s_tex[i].used < s_tex[victim].used)) victim = i;
+    }
     if (victim < 0 && s_fbk) starve();   /* the lent slots are missed */
 #ifdef DC_CONVSTAT
     if (victim < 0) s_cvh[s_fbk ? 2 : 3]++;
@@ -921,6 +962,8 @@ static pvr_ptr_t page4_for_(const DcPrim* p, uint32_t key, int* slot)
 
 /* ---- scenes ------------------------------------------------------------- */
 static void blit(int x, int y, int w, int h);
+static void blit_bg(int x, int y, int w, int h);
+static void bg_commit(void);
 
 /* Light frames (menus, text screens) are also drawn in software, so VRAM keeps
    a true copy of their frame buffer: games that draw on top of the previous
@@ -961,6 +1004,7 @@ static int buf_slot(int ox, int oy) { return ox >= 300 || oy >= 200; }
 /* Frames are drawn in software too only while they stay light: a frame
    after a heavy one is taken for heavy from the start. */
 static int s_shadow = 1;
+static int s_open_fill;     /* the scene being opened starts with a fill over the whole picture */
 static unsigned s_last_prims;
 /* A shadowed frame whose picture came out (almost) black: the game draws on
    black, so the software copy buys nothing (the prologue's text screens, a
@@ -1048,8 +1092,14 @@ static void fbk_set(int on)
         /* written once by the CPU: a texture cache keyed on these addresses
            (an emulator's) lets go of the slots' old pages */
         PW_DONE(3);
-        sq_set32(s_lend, 0, 2 * RTT_W * RTT_H * 2);
-        s_rtts[1] = s_lend; s_rtts[2] = (uint8_t*)s_lend + RTT_W * RTT_H * 2;
+        /* the PowerVR is done with every frame so far: slots drawn from in
+           the last two frames (the blit of a software-shadowed frame takes
+           four) are free to replace, else the first feedback frame found
+           none free, starved and went back to software (the prologue's
+           village fly-over stayed in software for good) */
+        for (int i = 0; i < s_ntex; i++) if ((uint32_t)(s_frame - s_tex[i].used) < 2u) s_tex[i].used = s_frame - 2u;
+        sq_set32(s_lend, 0, 2 * RTT_BYTES);
+        s_rtts[1] = s_lend; s_rtts[2] = (uint8_t*)s_lend + RTT_BYTES;
     } else {
         PW_DONE(3);         /* the PowerVR may still draw into them */
 #ifndef DC_PVR_LEND_TEST2
@@ -1075,12 +1125,21 @@ static void scene_open_ex(int ox, int oy, int cleared)
         s_slot_o[s_slot][0] = ox; s_slot_o[s_slot][1] = oy;
     }
     s_rtt_scene = s_rtt && (s_rtt_want || s_fbk);
-    if (s_rtt_scene) pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
+    if (s_rtt_scene) pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_STRIDE);
     else pvr_scene_begin();
     s_rtt_split = 0; s_rtt_hit = 0;
     if (s_big) s_dark = 0;
     s_big = 0;
-    s_shadow = s_last_prims <= SHADOW_MAX && !s_dark && !s_fbk;
+    /* a frame that starts with a fill over the whole picture is drawn from
+       scratch: the PowerVR's picture is the whole picture, no software copy
+       needed (the prologue's map fly-over ran in software for that) */
+    s_shadow = s_last_prims <= SHADOW_MAX && !s_dark && !s_fbk && !s_open_fill;
+    s_open_fill = 0;
+#ifdef DC_SOFTLOG
+    /* why a shadowed frame has no feedback target: reads itself, texture
+       hold after starving, software frames, other (first light frame) */
+    if (s_shadow) g_dc_softlog_why[s_rtt_want ? 0 : (uint32_t)(s_frame - s_starved) <= s_hold ? 1 : s_soft_frames ? 2 : 3]++;
+#endif
 #ifdef DC_SHLOG
     s_shl_cl = cleared;
 #endif
@@ -1126,7 +1185,7 @@ static void scene_open_ex(int ox, int oy, int cleared)
 #endif
     /* only the lines the display shows: below them VRAM holds other data
        (the prologue's text screens), black on a TV */
-    if (ok) blit(ox, oy, bw, s_fbk ? vh : bh);
+    if (ok) blit_bg(ox, oy, bw, s_fbk ? vh : bh);
     else if (prev) { rtt_quad_of(s_rtts[s_cur[s_slot]]); s_bg = 4; }
 }
 
@@ -1145,7 +1204,7 @@ static void rtt_readback(void)
     int w = d.w > 0 ? d.w : 320, h = d.h > 0 ? d.h : 240;
     const volatile uint16_t* src = (const volatile uint16_t*)s_rtt;
     for (int y = 0; y < h; y++) {
-        const volatile uint16_t* row = src + (y * 480 / h) * RTT_W;
+        const volatile uint16_t* row = src + (y * 480 / h) * RTT_STRIDE;
         uint16_t* o = &g_dc_vram[((s_oy + y) & 511) << 10];
         for (int x = 0; x < w; x++) {
             uint16_t c = row[x * 640 / w];
@@ -1166,6 +1225,7 @@ static void rtt_readback(void)
    scene from it. */
 static void rtt_split(void)
 {
+    bg_commit();
     ta_flush();
     pvr_list_finish();
     pvr_scene_finish();
@@ -1228,7 +1288,7 @@ static void scene_sync(void)
     pvr_scene_finish();
     rtt_readback();
     PW_READY(4);
-    pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_W);
+    pvr_scene_begin_rtt(s_rtt, 640, 480, RTT_STRIDE);
     pvr_list_begin(PVR_LIST_TR_POLY);
     s_hdr_key = ~0u;
     DcGpuDisplay d; dc_gpu_display(&d);
@@ -1350,6 +1410,7 @@ void dc_gpu_pvr_ovl_quad(int textured, float x0, float y0, float x1, float y1,
 static void scene_close(void)
 {
     if (!s_scene) return;
+    bg_commit();
     if (s_sync) { s_sync--; s_rtt_idle = 0; }
     /* A light frame was drawn in software too, exactly (mask bits,
        subtraction, frame feedback): show that picture over the PowerVR's
@@ -1363,6 +1424,10 @@ static void scene_close(void)
             const int ox = s_ox, oy = s_oy;
             s_ox = d.x; s_oy = d.y;
             blit(d.x, d.y, d.w, d.h);
+            g_dc_sw_shown++;
+#ifdef DC_SOFTLOG
+            g_dc_softlog_shown[0]++;
+#endif
             s_ox = ox; s_oy = oy;
             s_dark = picture_dark(d.x, d.y, d.w, d.h);
         }
@@ -1412,6 +1477,10 @@ static void show_vram_display(void)
 {
     DcGpuDisplay d; dc_gpu_display(&d);
     if (!d.enabled || d.depth24) return;
+    g_dc_sw_shown++;
+#ifdef DC_SOFTLOG
+    g_dc_softlog_shown[1]++;
+#endif
     scene_open_ex(d.x, d.y, 1);
     blit(d.x, d.y, d.w, d.h);
     scene_close();
@@ -1442,6 +1511,64 @@ static void dc_gpu_hw_flip_(void)
    it full screen, whenever that VRAM changed. */
 static pvr_ptr_t s_tex24;
 static uint32_t s_gen24 = ~0u;
+static uint32_t s_tex24_bg = ~0u;   /* the frame that last drew it as a background */
+/* The background a frame starts from when the game restored it in VRAM (a
+   copy of a kept picture: the prologue's map fly-over, every frame) goes
+   through the movie texture, not two texture slots: those slots are few in
+   a feedback frame, and the fly-over's eleven 8-bit pages left none, so it
+   starved and went back to software. */
+static int s_bg_pend, s_bg_wait, s_bgr[4];
+static void bg_commit(void)
+{
+    if (!s_bg_pend) return;
+    s_bg_pend = 0;
+    if (s_bg_wait) PW_(1, pvr_wait_render_done());
+    uint32_t* d = (uint32_t*)s_tex24;
+    const uint32_t tx = (uint32_t)s_bgr[0] & 1023;
+    const int w2 = (s_bgr[2] + 1) & ~1;
+    for (int v = 0; v < s_bgr[3]; v++, d += 256) {
+        const uint16_t* row = &g_dc_vram[(((uint32_t)s_bgr[1] + (uint32_t)v) & 511) << 10];
+        for (int u = 0; u < w2; u += 2) {
+            uint32_t c0 = row[(tx + (uint32_t)u) & 1023], c1 = row[(tx + (uint32_t)u + 1) & 1023];
+            c0 = 0x8000 | ((c0 & 31) << 10) | (c0 & (31 << 5)) | ((c0 >> 10) & 31);
+            c1 = 0x8000 | ((c1 & 31) << 10) | (c1 & (31 << 5)) | ((c1 >> 10) & 31);
+            d[u >> 1] = c0 | c1 << 16;
+        }
+    }
+}
+static void blit_bg(int x, int y, int w, int h)
+{
+    if (w > 512 || h > 256 || w <= 0 || h <= 0) { blit(x, y, w, h); return; }
+    if (!s_tex24) s_tex24 = pvr_mem_malloc(512 * 256 * 2);
+    if (!s_tex24) { blit(x, y, w, h); return; }
+    /* the last frame drew from it too: the PowerVR may still be at it, so
+       the texels go in at the end of this frame (its render has long ended
+       by then), before this frame is sent */
+    s_bgr[0] = x; s_bgr[1] = y; s_bgr[2] = w; s_bgr[3] = h;
+    s_bg_pend = 1; s_bg_wait = s_tex24_bg + 1u == s_frame;
+    /* (a frame drawn in software too changes that VRAM as it goes: now) */
+    if (!s_bg_wait || s_shadow) bg_commit();
+    s_tex24_bg = s_frame;
+    s_gen24 = ~0u;                  /* a 24-bit display converts it again */
+    s_filter = 0;
+    DcPrim p;
+    memset(&p, 0, sizeof p);
+    p.n = 4; p.tex = 1; p.raw = 1; p.depth = 3;
+    send_header_ex(&p, s_tex24, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, 512, 256);
+    const int cx[4] = {0, 1, 0, 1}, cy[4] = {0, 0, 1, 1};
+    pvr_vertex_t vx;
+    for (int k = 0; k < 4; k++) {
+        vx.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        vx.x = (float)(x + cx[k] * w - s_ox) * s_sx;
+        vx.y = (float)(y + cy[k] * h - s_oy) * s_sy;
+        vx.z = 1.0f;
+        vx.u = (float)(cx[k] * w) * (1.0f / 512.0f);
+        vx.v = (float)(cy[k] * h) * (1.0f / 256.0f);
+        vx.argb = 0xFFFFFFFFu; vx.oargb = 0;
+        ta_put(&vx, sizeof vx);
+    }
+    s_hdr_key = ~0u;
+}
 static void show_depth24(const DcGpuDisplay* d)
 {
     int w = d->w > 512 ? 512 : d->w, h = d->h > 256 ? 256 : d->h;
@@ -1466,6 +1593,8 @@ static void show_depth24(const DcGpuDisplay* d)
     last = gen; waited = 0;
     if (!s_tex24) s_tex24 = pvr_mem_malloc(512 * 256 * 2);
     if (!s_tex24) return;
+    if (s_tex24_bg + 1u >= s_frame) PW_DONE(3);     /* the last frame's background */
+    s_tex24_bg = ~0u;
     s_gen24 = gen;
     static uint16_t line[512] __attribute__((aligned(32)));
     int bytes = (w * 2 + 31) & ~31;
@@ -2054,7 +2183,30 @@ static void emit_prim1(const DcPrim* p, int rtt, int atx, int aty, const Xf* xf)
 
 int dc_cheats_prim(const DcPrim* p, DcPrim* q);
 void dc_cheats_draw(void);
+#ifdef DC_SOFTLOG
+/* Diagnostic: which prims still go to software, and why. [0] shadowed light
+   frame, [1] software frames (frame buffer read as a texture), [2] drawn
+   outside the frame buffer (into VRAM), [3] other declined; count and box
+   area of each, read by dc_host_kos.c. Also scenes and software frames shown. */
+static int hw_prim_(const DcPrim* p);
 int dc_gpu_hw_prim(const DcPrim* p)
+{
+    const unsigned sf = s_soft_frames;
+    const int r = hw_prim_(p);
+    if (r == 1) return r;
+    int x0 = p->v[0].x, x1 = x0, y0 = p->v[0].y, y1 = y0;
+    for (int k = 1; k < p->n; k++) { x0 = p->v[k].x < x0 ? p->v[k].x : x0; x1 = p->v[k].x > x1 ? p->v[k].x : x1; y0 = p->v[k].y < y0 ? p->v[k].y : y0; y1 = p->v[k].y > y1 ? p->v[k].y : y1; }
+    x0 = x0 < p->clip_x0 ? p->clip_x0 : x0; x1 = x1 > p->clip_x1 ? p->clip_x1 : x1;
+    y0 = y0 < p->clip_y0 ? p->clip_y0 : y0; y1 = y1 > p->clip_y1 ? p->clip_y1 : y1;
+    const unsigned ar = x1 >= x0 && y1 >= y0 ? (unsigned)(x1 - x0 + 1) * (unsigned)(y1 - y0 + 1) : 0;
+    const int k = r == 2 ? 0 : (sf || s_soft_frames) ? 1 : !frame_area(p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1) ? 2 : 3;
+    g_dc_softlog[k][0]++; g_dc_softlog[k][1] += ar;
+    return r;
+}
+static int hw_prim_(const DcPrim* p)
+#else
+int dc_gpu_hw_prim(const DcPrim* p)
+#endif
 {
     if (!g_dc_pvr_on) return 0;
     DcPrim cq;                  /* the title's cheats entry moves a few sprites */
@@ -2173,7 +2325,9 @@ void dc_gpu_hw_fill(int x, int y, int w, int h, uint16_t c)
         if (!frame_area(x, y, x + w - 1, y + h - 1)) return;
         /* only a fill over the whole picture clears the frame */
         DcGpuDisplay d; dc_gpu_display(&d);
-        int whole = !s_fbk || (w >= (d.w > 0 ? d.w : 320) && h >= (d.h > 0 ? d.h : 240) - 16);
+        const int covers = w >= (d.w > 0 ? d.w : 320) && h >= (d.h > 0 ? d.h : 240) - 16;
+        int whole = !s_fbk || covers;
+        s_open_fill = covers;
         scene_open_area_ex(x, y, x + w - 1, y + h - 1, whole);
     } else {
         /* a smaller fill (a window background...) inside the frame */
@@ -2280,7 +2434,7 @@ static void rtt_read_rect(pvr_ptr_t t, int ox, int oy, int sx, int sy, int dx, i
     for (int y = 0; y < h; y++) {
         int ry = (int)((float)(sy - oy + y) * s_sy);
         if (ry < 0 || ry >= 480) continue;
-        const volatile uint16_t* row = src + ry * RTT_W;
+        const volatile uint16_t* row = src + ry * RTT_STRIDE;
         uint16_t* o = &g_dc_vram[((dy + y) & 511) << 10];
         for (int x = 0; x < w; x++) {
             int rx = (int)((float)(sx - ox + x) * s_sx);
@@ -2399,14 +2553,15 @@ int dc_gpu_pvr_init(void)
     PVR_SET(PVR_FB_CFG_2, (PVR_GET(PVR_FB_CFG_2) | 0x8000) & ~8u);
     /* keep 256 KB free for the PowerVR's own use */
     pvr_ptr_t reserve = pvr_mem_malloc(256 * 1024);
-    s_rtt = s_rtts[0] = pvr_mem_malloc(RTT_W * RTT_H * 2);
+    s_rtt = s_rtts[0] = pvr_mem_malloc(RTT_BYTES);
+    pvr_txr_set_stride(RTT_STRIDE);
 #if PVR_FEEDBACK
-    s_rtts[1] = pvr_mem_malloc(RTT_W * RTT_H * 2);
-    s_rtts[2] = pvr_mem_malloc(RTT_W * RTT_H * 2);
+    s_rtts[1] = pvr_mem_malloc(RTT_BYTES);
+    s_rtts[2] = pvr_mem_malloc(RTT_BYTES);
     s_fbk = 1;
 #else
     /* two more targets' worth, used as texture slots until lent */
-    s_lend = pvr_mem_malloc(2 * RTT_W * RTT_H * 2);
+    s_lend = pvr_mem_malloc(LEND_SLOTS * 256 * 256 * 2);    /* >= 2 * RTT_BYTES */
 #ifndef DC_PVR_LEND_TEST
     if (s_lend) for (s_ntex = 0; s_ntex < LEND_SLOTS; s_ntex++) {
         s_tex[s_ntex].tex = (uint8_t*)s_lend + s_ntex * 256 * 256 * 2;

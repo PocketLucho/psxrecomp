@@ -40,7 +40,7 @@ volatile uint32_t g_dc_spbad, g_dc_spbad_a, g_dc_spgood;
 
 /* Release builds keep the serial port silent (KOS banner included): every
    byte out of it costs CPU time. Build with -DDC_LOG for the debug output. */
-#if defined(DC_LOG) || defined(DC_PROFILE)
+#if defined(DC_LOG) || defined(DC_PROFILE) || defined(DC_SOFTLOG)
 KOS_INIT_FLAGS(INIT_DEFAULT);
 #else
 KOS_INIT_FLAGS(INIT_DEFAULT | INIT_QUIET);
@@ -608,7 +608,9 @@ static void hud_update(const DcGpuDisplay* d)
        rewrite, B frame read back, O other */
     { extern unsigned g_dc_pvr_wait_us[8]; unsigned s = t - last, w[4];
       for (int i = 0; i < 4; i++) { w[i] = g_dc_pvr_wait_us[i] * 60u / s / 1000u; g_dc_pvr_wait_us[i] = 0; }
-      snprintf(g_dc_hud_text[2], sizeof g_dc_hud_text[2], "W R%3u T%3u B%3u O%3u", w[0], w[1], w[2], w[3]); }
+      /* SW: frames a second shown as drawn in software (0 = all PowerVR) */
+      extern unsigned g_dc_sw_shown; static unsigned sw0; unsigned sw = (g_dc_sw_shown - sw0) * 60u / s; sw0 = g_dc_sw_shown;
+      snprintf(g_dc_hud_text[2], sizeof g_dc_hud_text[2], "W R%3u T%3u B%3u O%3u SW%2u", w[0], w[1], w[2], w[3], sw); }
 #ifdef DC_SLOWCNT
     { extern volatile uint32_t g_dc_slowcnt; static uint32_t c0; uint32_t c = g_dc_slowcnt;
       extern uint32_t g_dc_slowh[1025]; unsigned top[3] = {0, 0, 0}, tc[3] = {0, 0, 0};
@@ -649,6 +651,15 @@ static void perf_report(const DcGpuDisplay* d)
     polls++;
     if ((unsigned)d->x != lx || (unsigned)d->y != ly) { flips++; lx = (unsigned)d->x; ly = (unsigned)d->y; }
     unsigned t = s_vblanks_total;
+#ifdef DC_SOFTLOG
+    { static unsigned lsw; extern unsigned g_dc_softlog[4][2], g_dc_softlog_shown[3], g_dc_softlog_why[4];
+      if (t - lsw >= 120) { lsw = t; char b[200];
+        snprintf(b, sizeof b, "[sw %u] shadow %u/%u softfr %u/%u vram %u/%u other %u/%u blits %u softshow %u why %u %u %u %u\n", t,
+                 g_dc_softlog[0][0], g_dc_softlog[0][1] >> 10, g_dc_softlog[1][0], g_dc_softlog[1][1] >> 10,
+                 g_dc_softlog[2][0], g_dc_softlog[2][1] >> 10, g_dc_softlog[3][0], g_dc_softlog[3][1] >> 10,
+                 g_dc_softlog_shown[0], g_dc_softlog_shown[1], g_dc_softlog_why[0], g_dc_softlog_why[1], g_dc_softlog_why[2], g_dc_softlog_why[3]);
+        dbgio_write_str(b); memset(g_dc_softlog_why, 0, sizeof g_dc_softlog_why); memset(g_dc_softlog, 0, sizeof g_dc_softlog); memset(g_dc_softlog_shown, 0, sizeof g_dc_softlog_shown); } }
+#endif
 #if defined(DC_LOG) || defined(DC_PROFILE)
     if (t - last_total >= 600) {
         char b[96];
